@@ -466,3 +466,84 @@ class RebaseCarryForwardTests(unittest.TestCase):
             [saved_same_head] if path == f"commits/{h1}/check-runs?filter=all" else orig_pages(path)
         )
         self.assertEqual(fixture.verdict()[2][0], "success")
+
+    def test_source_head_feedback_marker_floors_block_superseded_carried_proof(self):
+        h1, h2 = "a" * 40, "b" * 40
+        pid = "v1:" + "a" * 40
+        fixture = DispositionTests()
+        fixture.setUp()
+        fixture.decisions()
+        fixture.api.pr_patch_id = mock.Mock(return_value=pid)
+        fixture.api.force_push_ancestors = mock.Mock(return_value=[])
+        snap_h1 = fixture.api.snapshot(1)
+        state_h1, _, second_h1 = fixture.verdict(snap_h1)
+        self.assertEqual(second_h1[0], "success")
+        h1_evidence = {
+            "id": 801, "name": gate.EVIDENCE_CHECK, "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID}, "conclusion": "success",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps(state_h1)},
+        }
+        h1_feedback = {
+            "id": 802, "name": gate.FEEDBACK_CHECK, "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID}, "status": "completed", "conclusion": "neutral",
+            "external_id": f"codex-feedback-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps({
+                "version": 1, "head": h1, "base": fixture.pr["base"],
+                "disposition_floors": {"inline:11": 999},
+            })},
+        }
+        fixture.pr["head"]["sha"] = h2
+        fixture.metadata["code_review"] = {
+            "commit_sha": h2, "status": "running",
+            "has_any_findings": None, "has_unresolved_findings": None,
+        }
+        fixture.refresh_summary(status="Running", completion=120)
+        fixture.comments[0]["updated_at"] = iso(125)
+        fixture.api.force_push_ancestors = mock.Mock(return_value=[h1])
+        orig_pages = fixture.api.pages
+        fixture.api.pages = lambda path, key=None: (
+            [h1_evidence, h1_feedback] if path == f"commits/{h1}/check-runs?filter=all" else orig_pages(path)
+        )
+        self.assertEqual(fixture.verdict()[2][0], "pending")
+
+    def test_source_head_failed_rerun_blocks_carried_clean_proof(self):
+        h1, h2 = "a" * 40, "b" * 40
+        pid = "v1:" + "b" * 40
+        source_failed = {
+            "comment_id": 1,
+            "reviews": {"code_review": {"commit_sha": h1, "status": "failed",
+                                        "has_any_findings": None, "has_unresolved_findings": None}},
+            "digest": "h1-failed",
+            "current_head": False, "completed": False, "failed": True,
+            "unresolved": False, "unknown_findings": True, "has_findings": False, "clean": False,
+        }
+        carried = {
+            "source_head": h1, "patch_id": pid, "conclusion": "success",
+            "proof": {"kind": "clean_codex", "digest": "clean-h1"},
+            "inventory_digest": "empty-inv",
+        }
+        snap = sample(head=h2, completed=False, structured=source_failed) | {
+            "patch_id": pid, "inventory_digest": "empty-inv", "carried": carried,
+        }
+        state = gate.initialize(snap, 0)
+        self.assertEqual(gate.observe(state, snap, 0)[0], "pending")
+        self.assertEqual(gate.observe(state, snap, 30)[0], "pending")
+
+    def test_base_branch_name_containing_at_sign_matches_disposition(self):
+        fixture = DispositionTests()
+        fixture.setUp()
+        fixture.pr["base"] = {"ref": "release@v2", "sha": "d" * 40}
+        for index, item in enumerate(fixture.api.snapshot(1)["inventory"]):
+            body = (f"Codex review: fixed\nHead: {'a' * 40}\nBase: release@v2@{'d' * 40}\n"
+                    + (f"Finding: {item['key']}\n" if not item["key"].startswith("inline:") else "")
+                    + "Reason: Verified.\nEvidence: Test passed.")
+            comment = {"id": 301 + index, "node_id": f"Decision_{301 + index}",
+                       "user": copy.deepcopy(fixture.user), "created_at": iso(110),
+                       "updated_at": iso(110), "body": body}
+            if item["key"].startswith("inline:"):
+                comment["in_reply_to_id"] = int(item["key"].split(":")[1])
+                fixture.inline.append(comment)
+            else:
+                fixture.comments.append(comment)
+        self.assertEqual(fixture.verdict()[2][0], "success")

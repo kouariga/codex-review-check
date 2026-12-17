@@ -271,8 +271,13 @@ def observe(state, snapshot, now):
         state["review_since"] = max(state.get("review_since", float("-inf")), state.pop("manual_since"))
     carried = snapshot.get("carried")
     reviews_map = (structured or {}).get("reviews") or {}
+    watched_heads = {state["head"]} | ({carried["source_head"]} if carried else set())
     any_current_head_failed = any(
         isinstance(r, dict) and r.get("commit_sha") == state["head"] and r.get("status") == "failed"
+        for r in reviews_map.values()
+    )
+    any_source_head_failed = any(
+        isinstance(r, dict) and r.get("commit_sha") in watched_heads and r.get("status") == "failed"
         for r in reviews_map.values()
     )
     any_current_head_findings = any(
@@ -285,7 +290,7 @@ def observe(state, snapshot, now):
         carried and carried.get("patch_id") and carried["patch_id"] == snapshot.get("patch_id")
         and not snapshot.get("unresolved_threads", False)
         and not snapshot["failed"]
-        and not any_current_head_failed
+        and not any_source_head_failed
         and not any_current_head_findings
         and not (structured and structured["current_head"] and structured["failed"])
         and not (structured and structured["current_head"] and structured["completed"]
@@ -538,6 +543,29 @@ class GitHub:
                     or saved.get("head") != prev_head
                     or saved.get("patch_id") != current_patch_id):
                 continue
+            carried_floors = {"disposition_floors": dict(saved.get("disposition_floors") or {})}
+            fb_ext = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}"
+            fb_legacy = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}:"
+            for fb in checks:
+                ext = fb.get("external_id") or ""
+                if (fb.get("name") != FEEDBACK_CHECK or fb.get("head_sha") != prev_head
+                        or (fb.get("app") or {}).get("id") != ACTIONS_APP_ID
+                        or fb.get("status") != "completed" or fb.get("conclusion") != "neutral"
+                        or (ext != fb_ext and not ext.startswith(fb_legacy))):
+                    continue
+                try:
+                    fb_saved = json.loads((fb.get("output") or {}).get("text") or "")
+                except (ValueError, TypeError):
+                    continue
+                if (isinstance(fb_saved, dict) and fb_saved.get("version") == 1
+                        and fb_saved.get("head") == prev_head
+                        and isinstance(fb_saved.get("disposition_floors"), dict)):
+                    valid_fb_floors = {
+                        k: v for k, v in fb_saved["disposition_floors"].items()
+                        if isinstance(k, str) and re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", k)
+                        and type(v) is int and v > 0
+                    }
+                    advance_floors(carried_floors, valid_fb_floors)
             return {
                 "source_head": prev_head,
                 "patch_id": current_patch_id,
@@ -545,7 +573,7 @@ class GitHub:
                 "proof": saved.get("proof"),
                 "inventory_digest": saved.get("inventory_digest"),
                 "review_digest": saved.get("review_digest"),
-                "disposition_floors": saved.get("disposition_floors", {}),
+                "disposition_floors": carried_floors["disposition_floors"],
             }
         return None
 
@@ -775,7 +803,7 @@ class GitHub:
                 decision["unedited"] = unedited
                 base_ref_ok = True
                 if "Base" in value:
-                    declared_ref = value["Base"].strip().split("@", 1)[0]
+                    declared_ref = re.sub(r"@[0-9a-f]{40}$", "", value["Base"].strip())
                     permitted_refs = {base["ref"]} | (set(allowed_base_refs) if allowed_base_refs else set())
                     base_ref_ok = declared_ref in permitted_refs or allow_base_retarget
                 decision["head_match"] = value["Head"] in allowed_heads and base_ref_ok
