@@ -1,5 +1,4 @@
 import copy
-import json
 import unittest
 
 from test_codex_review_gate import FakeGitHub, gate, sample
@@ -56,6 +55,8 @@ class StackEvents(unittest.TestCase):
         for live_head in (HEAD, REPLAY):
             with self.subTest(live_head=live_head):
                 self.checks = self.checks[:1]
+                if live_head == REPLAY:
+                    self.assertEqual(self.replay()[1], "success")
                 self.retarget(live_head)
                 state, result = self.replay()
                 self.assertEqual(result, "success")
@@ -71,6 +72,18 @@ class StackEvents(unittest.TestCase):
         self.feedback(True)
         with self.assertRaises(ValueError):
             self.retarget(HEAD)
+        self.assertEqual(self.replay()[1], "pending")
+
+    def test_missing_proof_digest_cannot_carry(self):
+        for value in (None, "", 42):
+            self.state["proof"]["digest"] = value
+            self.checks = [saved_check(conclusion="success", state=self.state)]
+            self.assertEqual(self.replay()[1], "pending")
+
+    def test_revoked_approval_cannot_be_used_as_a_pending_review(self):
+        newer = dict(version=1, head=HEAD, patch_id=PATCH)
+        self.checks.append(saved_check(conclusion="failure", identifier=5, state=newer))
+        self.assertIsNone(self.api.carried_evidence(1, REPLAY, PATCH, None, []))
 
     def test_later_failure_or_missing_digest_never_restores_older_success(self):
         for change, conclusion in (({}, "failure"), ({"inventory_digest": None}, "success"),

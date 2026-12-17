@@ -80,6 +80,39 @@ jobs:
                       "performed_via_github_app": {"id": (value.get("performed_via_github_app") or {}).get("id")}}
 
 
+          def remapped_replies(inventory, dispositions, head, carried):
+              source = carried["source_head"]
+              previous = copy.deepcopy(inventory)
+              replies = []
+              for item in previous:
+                  key = item["key"]
+                  decision = dispositions[key]
+                  row = {"finding": key, "id": decision["id"], "author": decision["author"], "digest": decision["digest"]}
+                  replies.append(row)
+                  if "root" not in item:
+                      continue
+                  root = item["root"]
+                  thread = [root, *item["replies"]]
+                  if not any(comment["commit_id"] == head for comment in thread):
+                      continue
+                  anchor = ("original_commit_id", "path", "diff_hunk", "original_line", "line", "side")
+                  if not (re.fullmatch(r"[0-9a-f]{40}", root["original_commit_id"] or "")
+                          and all(root[field] for field in anchor)
+                          and all(comment["commit_id"] == head and all(comment[k] == root[k] for k in anchor)
+                                  for comment in thread)):
+                      return None
+                  for comment in thread:
+                      comment["commit_id"] = source
+                  matches = [reply for reply in item["replies"] if reply["id"] == decision["id"]]
+                  if len(matches) != 1:
+                      return None
+                  row["digest"] = digest(matches[0])
+              proof = carried["proof"]
+              if digest(previous) != carried["inventory_digest"] or replies != proof.get("replies"):
+                  return None
+              return [row | {"digest": dispositions[row["finding"]]["digest"]} for row in replies]
+
+
           def base_identity(pr):
               return {"ref": pr["base"]["ref"], "sha": pr["base"]["sha"]}
 
@@ -209,6 +242,13 @@ jobs:
               return {"outcome": outcomes[lines[0]], **fields}
 
 
+          def valid_floors(floors):
+              return isinstance(floors, dict) and all(
+                  isinstance(key, str) and re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", key)
+                  and type(value) is int and value > 0 for key, value in floors.items()
+              )
+
+
           def advance_floors(state, additions):
               if not additions:
                   return
@@ -314,8 +354,10 @@ jobs:
                   isinstance(r, dict) and r.get("commit_sha") == state["head"] and r.get("status") == "failed"
                   for r in reviews_map.values()
               )
-              any_source_head_failed = any(
-                  isinstance(r, dict) and r.get("commit_sha") in watched_heads and r.get("status") == "failed"
+              source_heads = watched_heads - {state["head"]}
+              source_review_restarted = any(
+                  isinstance(r, dict) and r.get("commit_sha") in source_heads
+                  and r.get("status") != "completed"
                   for r in reviews_map.values()
               )
               any_current_head_findings = any(
@@ -339,7 +381,7 @@ jobs:
                   carried and carried.get("patch_id") and carried["patch_id"] == snapshot.get("patch_id")
                   and not snapshot.get("unresolved_threads", False)
                   and not snapshot["failed"]
-                  and not any_source_head_failed
+                  and not any_current_head_failed and not source_review_restarted
                   and not any_source_head_unknown
                   and not any_current_head_findings
                   and not (structured and structured["current_head"] and structured["failed"])
@@ -353,23 +395,22 @@ jobs:
                                            and not structured["failed"] and snapshot["completed"] and not snapshot["failed"]
                                            and snapshot.get("review_completed", snapshot["completed"])
                                            and not snapshot.get("unresolved_threads", False))
-              carried_head_finished = bool(
-                  carried_usable and structured and not structured["current_head"]
+              pending_dispositions = bool(
+                  carried_usable and carried.get("conclusion") != "success"
+                  and carried.get("proof") is None and carried.get("inventory_digest") is None
+                  and structured and not structured["current_head"]
                   and structured["completed"] and not structured["unknown_findings"]
                   and not structured["failed"]
                   and all(review["commit_sha"] == carried["source_head"] for review in structured["reviews"].values())
               )
-              review_finished = current_head_finished or carried_head_finished
-              lifecycle_valid = review_finished and not structured["unresolved"]
+              review_finished = current_head_finished or pending_dispositions
+              lifecycle_valid = current_head_finished and not structured["unresolved"]
               findings = (list(snapshot.get("findings", []))
                           + [review["id"] for review in snapshot.get("review_findings", [])]
                           + [item["key"] for item in snapshot.get("inventory", [])])
               proof = None
               if lifecycle_valid and structured["clean"] and not findings:
                   proof = {"kind": "clean_codex", "digest": structured["digest"]}
-                  if carried_head_finished and not current_head_finished:
-                      proof["carried_from"] = carried["source_head"]
-                      proof["patch_id"] = carried["patch_id"]
               dispositions = snapshot.get("dispositions", {})
               if carried:
                   advance_floors(state, carried.get("disposition_floors"))
@@ -384,14 +425,18 @@ jobs:
                               "author": dispositions[key]["author"], "digest": dispositions[key]["digest"]}
                              for key in sorted(dispositions)]
                   proof = {"kind": "verified_dispositions", "replies": replies, "digest": digest(replies)}
-                  if carried_head_finished and not current_head_finished:
+                  if pending_dispositions:
                       proof["carried_from"] = carried["source_head"]
                       proof["patch_id"] = carried["patch_id"]
               if (proof is None and carried_usable and carried.get("conclusion") == "success"
                       and isinstance(carried.get("proof"), dict)
-                      and carried.get("inventory_digest") is not None
-                      and snapshot.get("inventory_digest") == carried.get("inventory_digest")):
+                      and isinstance(carried["proof"].get("digest"), str) and carried["proof"]["digest"]
+                      and carried.get("inventory_digest")
+                      and (snapshot.get("inventory_digest") == carried["inventory_digest"] or carried.get("remapped_replies"))):
                   prior_proof = copy.deepcopy(carried["proof"])
+                  if carried.get("remapped_replies"):
+                      replies = carried["remapped_replies"]
+                      prior_proof.update(replies=replies, digest=digest(replies))
                   if prior_proof.get("kind") == "clean_codex" and not findings and not any_source_head_findings:
                       origin = prior_proof.get("origin_head") or prior_proof.get("carried_from") or carried["source_head"]
                       proof = prior_proof | {"carried_from": carried["source_head"], "origin_head": origin, "patch_id": carried["patch_id"]}
@@ -583,19 +628,23 @@ jobs:
                       except Exception:
                           continue
                       owned = [c for c in checks
-                               if c.get("name") == EVIDENCE_CHECK
+                               if c.get("name") == EVIDENCE_CHECK and c.get("head_sha") == prev_head
                                and (c.get("app") or {}).get("id") == ACTIONS_APP_ID
                                and c.get("external_id") == external]
                       check = max(owned, key=lambda c: c["id"]) if owned else None
                       saved = None
                       if check is not None:
                           try:
-                              parsed = json.loads((check.get("output") or {}).get("text") or "")
+                              parsed = json.loads((check.get("output") or {}).get("text") or "", object_pairs_hook=unique_object)
                           except (ValueError, TypeError):
                               parsed = None
-                          if (isinstance(parsed, dict) and parsed.get("version") == 1
+                          if (isinstance(parsed, dict) and type(parsed.get("version")) is int and parsed["version"] == 1
                                   and parsed.get("head") == prev_head
                                   and parsed.get("patch_id") == current_patch_id):
+                              if not valid_floors(parsed.get("disposition_floors", {})):
+                                  return None
+                              if check.get("conclusion") != "success" and any(c.get("conclusion") == "success" for c in owned):
+                                  return None
                               saved = parsed
                               if prev_head not in equivalent_heads:
                                   equivalent_heads.append(prev_head)
@@ -606,25 +655,21 @@ jobs:
                           ext = fb.get("external_id") or ""
                           if (fb.get("name") != FEEDBACK_CHECK or fb.get("head_sha") != prev_head
                                   or (fb.get("app") or {}).get("id") != ACTIONS_APP_ID
-                                  or fb.get("status") != "completed" or fb.get("conclusion") != "neutral"
                                   or (ext != fb_ext and not ext.startswith(fb_legacy))):
                               continue
                           try:
-                              fb_saved = json.loads((fb.get("output") or {}).get("text") or "")
+                              fb_saved = json.loads((fb.get("output") or {}).get("text") or "", object_pairs_hook=unique_object)
                           except (ValueError, TypeError):
-                              continue
-                          if (isinstance(fb_saved, dict) and fb_saved.get("version") == 1
-                                  and fb_saved.get("head") == prev_head
-                                  and (saved is not None or fb_saved.get("patch_id") == current_patch_id)
-                                  and isinstance(fb_saved.get("disposition_floors"), dict)):
+                              return None
+                          if (fb.get("status") != "completed" or fb.get("conclusion") != "neutral"
+                                  or not isinstance(fb_saved, dict) or type(fb_saved.get("version")) is not int
+                                  or fb_saved["version"] != 1 or fb_saved.get("head") != prev_head
+                                  or not valid_floors(fb_saved.get("disposition_floors"))):
+                              return None
+                          if saved is not None or fb_saved.get("patch_id") == current_patch_id:
                               if prev_head not in equivalent_heads:
                                   equivalent_heads.append(prev_head)
-                              valid_fb_floors = {
-                                  k: v for k, v in fb_saved["disposition_floors"].items()
-                                  if isinstance(k, str) and re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", k)
-                                  and type(v) is int and v > 0
-                              }
-                              advance_floors(merged_floors, valid_fb_floors)
+                              advance_floors(merged_floors, fb_saved["disposition_floors"])
                       if saved is None:
                           continue
                       entry = {
@@ -988,19 +1033,29 @@ jobs:
                       valid_heads=valid_heads, allowed_base_refs=same_head_refs, allow_base_retarget=bool(carried),
                   )
                   if carried and isinstance(carried.get("proof"), dict) and carried["proof"].get("kind") == "verified_dispositions":
-                      expected_replies = {row["finding"]: row for row in carried["proof"].get("replies", [])
-                                          if isinstance(row, dict) and "finding" in row}
+                      replies = carried["proof"].get("replies", [])
+                      expected_replies = {row["finding"]: row for row in replies if isinstance(row, dict) and "finding" in row}
                       keys = {item["key"] for item in inventory}
-                      carried["dispositions_preserved"] = bool(keys) and keys == set(expected_replies) == set(dispositions) and all(
+                      preserved = (carried.get("conclusion") == "success" and bool(keys)
+                                   and len(replies) == len(keys) and digest(replies) == carried["proof"].get("digest")
+                                   and keys == set(expected_replies) == set(dispositions))
+                      preserved = preserved and all(
                           dispositions[key]["id"] == expected_replies[key]["id"]
                           and dispositions[key]["author"] == expected_replies[key]["author"]
-                          and dispositions[key]["digest"] == expected_replies[key]["digest"]
                           and dispositions[key].get("unedited") is True
                           and dispositions[key].get("head_match") is True
                           and dispositions[key].get("finding_match") is True
                           and dispositions[key].get("after_findings") is True
                           for key in keys
                       )
+                      if preserved and inventory_digest != carried.get("inventory_digest"):
+                          replies = remapped_replies(inventory, dispositions, head, carried)
+                          preserved = replies is not None
+                          if preserved:
+                              carried["remapped_replies"] = replies
+                      elif preserved:
+                          preserved = all(dispositions[key]["digest"] == expected_replies[key]["digest"] for key in keys)
+                      carried["dispositions_preserved"] = preserved
                   after = self.repo_call(f"pulls/{number}")
                   after_patch_id = patch_id if after["base"]["ref"] == pr["base"]["ref"] else self.pr_patch_id(after["base"]["sha"], head)
                   if (after["head"]["sha"] != head
@@ -1060,13 +1115,14 @@ jobs:
               event_floors = {"disposition_floors": dict(getattr(api, "disposition_floors", {}))}
               feedback_external = f"codex-feedback-v1:{api.repo}:{number}:{head}"
               legacy_feedback_prefix = f"codex-feedback-v1:{api.repo}:{number}:{head}:"
+              stale_feedback = False
               for check in checks:
                   ext_id = check.get("external_id") or ""
                   if (check.get("name") != FEEDBACK_CHECK or check.get("head_sha") != head
                           or (check.get("app") or {}).get("id") != ACTIONS_APP_ID
                           or (ext_id != feedback_external and not ext_id.startswith(legacy_feedback_prefix))):
                       continue
-                  saved = json.loads(check["output"]["text"])
+                  saved = json.loads(check["output"]["text"], object_pairs_hook=unique_object)
                   saved_base = saved.get("base") if isinstance(saved, dict) else None
                   if (not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1
                           or saved.get("head") != head
@@ -1074,13 +1130,11 @@ jobs:
                           or not isinstance(saved_base.get("ref"), str) or not saved_base["ref"]
                           or not isinstance(saved_base.get("sha"), str)
                           or not re.fullmatch(r"[0-9a-f]{40}", saved_base["sha"])
-                          or not base_compatible(saved_base, base, saved.get("patch_id"), current_patch_id)
                           or check.get("status") != "completed" or check.get("conclusion") != "neutral"
-                          or not isinstance(saved.get("disposition_floors"), dict)
-                          or any(not isinstance(key, str) or not re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", key)
-                                 or type(value) is not int or value <= 0
-                                 for key, value in saved["disposition_floors"].items())):
+                          or not valid_floors(saved.get("disposition_floors"))):
                       raise ValueError("Invalid saved feedback event")
+                  if not base_compatible(saved_base, base, saved.get("patch_id"), current_patch_id):
+                      stale_feedback = True
                   advance_floors(event_floors, saved["disposition_floors"])
               floors = event_floors["disposition_floors"]
               history = [c for c in checks
@@ -1091,6 +1145,11 @@ jobs:
               owned = [c for c in history if c.get("external_id") == external]
               if sum(c["conclusion"] is None for c in owned) > 1:
                   raise ValueError("Multiple active owned checks; refusing ambiguous state")
+              if stale_feedback and not current_patch_id:
+                  raise ValueError("Cannot verify saved feedback against the new base")
+              if stale_feedback:
+                  print("PR base changed; saved feedback cannot approve the intermediate diff", flush=True)
+                  return False
               now = clock()
               check_id = None
               if owned:
@@ -1109,6 +1168,9 @@ jobs:
                   # Preserve success only while its exact evidence still agrees.
                   current_patch_id = api.pr_patch_id(base["sha"], head) if hasattr(api, "pr_patch_id") else None
                   if not base_compatible(state.get("base"), base, state.get("patch_id"), current_patch_id):
+                      if check["conclusion"] == "success" and original_proof and state.get("patch_id") and current_patch_id:
+                          print("PR base changed; saved approval cannot approve the intermediate diff", flush=True)
+                          return False
                       state.pop("proof", None)
                       state["candidate"] = state["candidate_at"] = None
                   elif check["conclusion"] == "success":

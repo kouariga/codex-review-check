@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 
 import test_dispositions as fixtures
 from test_codex_review_gate import gate
@@ -14,8 +15,7 @@ class InlineRemapTests(unittest.TestCase):
         f.reviews = f.reviews[:1]
         f.resolved = {11: True}
         self.head = f.pr["head"]["sha"]
-        self.patch = "v1:" + "f" * 40
-        f.api.pr_patch_id = lambda *_: self.patch
+        f.api.pr_patch_id = lambda *_: "v1:" + "f" * 40
         f.api.force_push_ancestors = lambda *_: list(self.saved)
         self.saved = {}
         f.api.pages = lambda path, key=None: self.saved_pages(path) if path.startswith("commits/") else f.pages(path)
@@ -68,8 +68,29 @@ class InlineRemapTests(unittest.TestCase):
             (0, "body", "New finding"), (1, "body", f.inline[1]["body"] + " Extra."),
             (0, "line", 245), (1, "path", "different.swift"), (0, "diff_hunk", "other"),
         ):
-            with self.subTest(index=index, field=field), fixtures.mock.patch.dict(f.inline[index], {field: value}):
+            with self.subTest(index=index, field=field), mock.patch.dict(f.inline[index], {field: value}):
                 self.assertEqual(f.verdict()[2][0], "pending")
+
+    def test_old_completed_summary_cannot_bypass_changed_inventory(self):
+        f = self.fixture
+        f.metadata["code_review"] = dict(commit_sha=self.head, status="completed",
+                                          has_any_findings=True, has_unresolved_findings=False)
+        f.refresh_summary()
+        f.comments[0]["updated_at"] = fixtures.iso(100)
+        self.assertEqual(f.verdict()[2][0], "success")
+        f.inline[0]["line"] += 1
+        self.assertEqual(f.verdict()[2][0], "pending")
+
+    def test_restarted_source_review_blocks_remap(self):
+        f = self.fixture
+        f.metadata["code_review"]["commit_sha"] = self.head
+        f.refresh_summary(status="Running")
+        self.assertEqual(f.verdict()[2][0], "pending")
+
+    def test_new_reply_invalidates_original_inventory(self):
+        f = self.fixture
+        f.inline.append(f.inline[1] | {"id": 105, "body": "Please double-check."})
+        self.assertEqual(f.verdict()[2][0], "pending")
 
     def test_invalid_decision_or_mismatched_evidence_blocks_remap(self):
         f = self.fixture
@@ -82,5 +103,5 @@ class InlineRemapTests(unittest.TestCase):
             (self.original["proof"]["replies"][0], {"digest": "0" * 64}),
             (self.original["disposition_floors"], {"inline:11": 102}),
         ):
-            with self.subTest(changes=changes), fixtures.mock.patch.dict(target, changes):
+            with self.subTest(changes=changes), mock.patch.dict(target, changes):
                 self.assertEqual(f.verdict()[2][0], "pending")
