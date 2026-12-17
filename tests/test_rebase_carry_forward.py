@@ -547,3 +547,62 @@ class RebaseCarryForwardTests(unittest.TestCase):
             else:
                 fixture.comments.append(comment)
         self.assertEqual(fixture.verdict()[2][0], "success")
+
+    def test_source_head_rerun_with_findings_blocks_carried_clean_proof(self):
+        h1, h2 = "a" * 40, "b" * 40
+        pid = "v1:" + "c" * 40
+        source_findings = {
+            "comment_id": 1,
+            "reviews": {"code_review": {"commit_sha": h1, "status": "completed",
+                                        "has_any_findings": True, "has_unresolved_findings": True}},
+            "digest": "h1-findings",
+            "current_head": False, "completed": True, "failed": False,
+            "unresolved": True, "unknown_findings": False, "has_findings": True, "clean": False,
+        }
+        carried = {
+            "source_head": h1, "patch_id": pid, "conclusion": "success",
+            "proof": {"kind": "clean_codex", "digest": "clean-h1"},
+            "inventory_digest": "empty-inv",
+        }
+        snap = sample(head=h2, completed=False, structured=source_findings) | {
+            "patch_id": pid, "inventory_digest": "empty-inv", "carried": carried,
+        }
+        state = gate.initialize(snap, 0)
+        self.assertEqual(gate.observe(state, snap, 0)[0], "pending")
+        self.assertEqual(gate.observe(state, snap, 30)[0], "pending")
+
+    def test_carried_evidence_skips_unaccepted_intermediate_rebase_to_find_accepted_ancestor(self):
+        h1, h2, h3 = "a" * 40, "b" * 40, "c" * 40
+        pid = "v1:" + "d" * 40
+        api = gate.GitHub("tok", "owner/repo")
+        api.force_push_ancestors = mock.Mock(return_value=[h2, h1])
+        h2_pending = {
+            "id": 901, "name": gate.EVIDENCE_CHECK, "head_sha": h2,
+            "app": {"id": gate.ACTIONS_APP_ID}, "conclusion": "failure",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h2}",
+            "output": {"text": json.dumps({
+                "version": 1, "head": h2, "patch_id": pid,
+                "disposition_floors": {"inline:11": 500},
+            })},
+        }
+        h1_success = {
+            "id": 900, "name": gate.EVIDENCE_CHECK, "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID}, "conclusion": "success",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps({
+                "version": 1, "head": h1, "patch_id": pid,
+                "proof": {"kind": "clean_codex", "digest": "clean-h1"},
+                "inventory_digest": "empty-inv",
+                "disposition_floors": {"inline:11": 200},
+            })},
+        }
+        api.pages = lambda path, key=None: (
+            [h2_pending] if path == f"commits/{h2}/check-runs?filter=all"
+            else ([h1_success] if path == f"commits/{h1}/check-runs?filter=all" else [])
+        )
+        carried = api.carried_evidence(1, h3, pid, None, [])
+        self.assertIsNotNone(carried)
+        self.assertEqual(carried["source_head"], h1)
+        self.assertEqual(carried["conclusion"], "success")
+        self.assertEqual(carried["proof"]["kind"], "clean_codex")
+        self.assertEqual(carried["disposition_floors"]["inline:11"], 500)

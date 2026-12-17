@@ -271,7 +271,11 @@ def observe(state, snapshot, now):
         state["review_since"] = max(state.get("review_since", float("-inf")), state.pop("manual_since"))
     carried = snapshot.get("carried")
     reviews_map = (structured or {}).get("reviews") or {}
-    watched_heads = {state["head"]} | ({carried["source_head"]} if carried else set())
+    watched_heads = {state["head"]}
+    if carried:
+        watched_heads.add(carried["source_head"])
+        if isinstance(carried.get("proof"), dict) and carried["proof"].get("origin_head"):
+            watched_heads.add(carried["proof"]["origin_head"])
     any_current_head_failed = any(
         isinstance(r, dict) and r.get("commit_sha") == state["head"] and r.get("status") == "failed"
         for r in reviews_map.values()
@@ -286,11 +290,23 @@ def observe(state, snapshot, now):
              or r.get("has_unresolved_findings") is None)
         for r in reviews_map.values()
     )
+    any_source_head_unknown = any(
+        isinstance(r, dict) and r.get("commit_sha") in watched_heads and r.get("status") == "completed"
+        and (r.get("has_any_findings") is None or r.get("has_unresolved_findings") is None)
+        for r in reviews_map.values()
+    )
+    any_source_head_findings = any(
+        isinstance(r, dict) and r.get("commit_sha") in watched_heads and r.get("status") == "completed"
+        and (r.get("has_any_findings") is True or r.get("has_any_findings") is None
+             or r.get("has_unresolved_findings") is None)
+        for r in reviews_map.values()
+    )
     carried_usable = bool(
         carried and carried.get("patch_id") and carried["patch_id"] == snapshot.get("patch_id")
         and not snapshot.get("unresolved_threads", False)
         and not snapshot["failed"]
         and not any_source_head_failed
+        and not any_source_head_unknown
         and not any_current_head_findings
         and not (structured and structured["current_head"] and structured["failed"])
         and not (structured and structured["current_head"] and structured["completed"]
@@ -342,7 +358,7 @@ def observe(state, snapshot, now):
             and carried.get("inventory_digest") is not None
             and snapshot.get("inventory_digest") == carried.get("inventory_digest")):
         prior_proof = copy.deepcopy(carried["proof"])
-        if prior_proof.get("kind") == "clean_codex" and not findings:
+        if prior_proof.get("kind") == "clean_codex" and not findings and not any_source_head_findings:
             origin = prior_proof.get("origin_head") or prior_proof.get("carried_from") or carried["source_head"]
             proof = prior_proof | {"carried_from": carried["source_head"], "origin_head": origin, "patch_id": carried["patch_id"]}
         elif (prior_proof.get("kind") == "verified_dispositions"
@@ -520,6 +536,8 @@ class GitHub:
             sha = review.get("commit_id")
             if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) and sha != head and sha not in candidates:
                 candidates.append(sha)
+        merged_floors = {"disposition_floors": {}}
+        fallback = None
         for prev_head in candidates[:5]:
             external = f"codex-gate-v1:{self.repo}:{number}:{prev_head}"
             try:
@@ -543,7 +561,7 @@ class GitHub:
                     or saved.get("head") != prev_head
                     or saved.get("patch_id") != current_patch_id):
                 continue
-            carried_floors = {"disposition_floors": dict(saved.get("disposition_floors") or {})}
+            advance_floors(merged_floors, saved.get("disposition_floors") or {})
             fb_ext = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}"
             fb_legacy = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}:"
             for fb in checks:
@@ -565,17 +583,25 @@ class GitHub:
                         if isinstance(k, str) and re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", k)
                         and type(v) is int and v > 0
                     }
-                    advance_floors(carried_floors, valid_fb_floors)
-            return {
+                    advance_floors(merged_floors, valid_fb_floors)
+            entry = {
                 "source_head": prev_head,
                 "patch_id": current_patch_id,
                 "conclusion": check.get("conclusion"),
                 "proof": saved.get("proof"),
                 "inventory_digest": saved.get("inventory_digest"),
                 "review_digest": saved.get("review_digest"),
-                "disposition_floors": carried_floors["disposition_floors"],
+                "disposition_floors": dict(merged_floors["disposition_floors"]),
             }
-        return None
+            proof_obj = saved.get("proof")
+            if (check.get("conclusion") == "success" and isinstance(proof_obj, dict)
+                    and proof_obj.get("kind") in ("clean_codex", "verified_dispositions")):
+                return entry
+            if fallback is None:
+                fallback = entry
+        if fallback is not None:
+            fallback["disposition_floors"] = dict(merged_floors["disposition_floors"])
+        return fallback
 
     def call(self, path, data=None, method=None):
         payload = None if data is None else json.dumps(data).encode()
