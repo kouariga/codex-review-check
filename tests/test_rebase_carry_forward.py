@@ -606,3 +606,38 @@ class RebaseCarryForwardTests(unittest.TestCase):
         self.assertEqual(carried["conclusion"], "success")
         self.assertEqual(carried["proof"]["kind"], "clean_codex")
         self.assertEqual(carried["disposition_floors"]["inline:11"], 500)
+
+    def test_carried_evidence_merges_floors_across_all_equivalent_candidates(self):
+        h1, h2, h3 = "a" * 40, "b" * 40, "c" * 40
+        pid = "v1:" + "e" * 40
+        api = gate.GitHub("tok", "owner/repo")
+        api.force_push_ancestors = mock.Mock(return_value=[h2, h1])
+        structured = {"reviews": {"code_review": {"commit_sha": h1}}}
+        h1_success = {
+            "id": 910, "name": gate.EVIDENCE_CHECK, "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID}, "conclusion": "success",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps({
+                "version": 1, "head": h1, "patch_id": pid,
+                "proof": {"kind": "verified_dispositions", "digest": "d1"},
+                "inventory_digest": "inv1",
+                "disposition_floors": {"inline:11": 101},
+            })},
+        }
+        h2_feedback = {
+            "id": 911, "name": gate.FEEDBACK_CHECK, "head_sha": h2,
+            "app": {"id": gate.ACTIONS_APP_ID}, "status": "completed", "conclusion": "neutral",
+            "external_id": f"codex-feedback-v1:owner/repo:1:{h2}",
+            "output": {"text": json.dumps({
+                "version": 1, "head": h2, "patch_id": pid,
+                "disposition_floors": {"inline:11": 999},
+            })},
+        }
+        api.pages = lambda path, key=None: (
+            [h1_success] if path == f"commits/{h1}/check-runs?filter=all"
+            else ([h2_feedback] if path == f"commits/{h2}/check-runs?filter=all" else [])
+        )
+        carried = api.carried_evidence(1, h3, pid, structured, [])
+        self.assertIsNotNone(carried)
+        self.assertEqual(carried["source_head"], h1)
+        self.assertEqual(carried["disposition_floors"]["inline:11"], 999)

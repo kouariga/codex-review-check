@@ -537,6 +537,7 @@ class GitHub:
             if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) and sha != head and sha not in candidates:
                 candidates.append(sha)
         merged_floors = {"disposition_floors": {}}
+        accepted = None
         fallback = None
         for prev_head in candidates[:5]:
             external = f"codex-gate-v1:{self.repo}:{number}:{prev_head}"
@@ -550,18 +551,18 @@ class GitHub:
                      if c.get("name") == EVIDENCE_CHECK
                      and (c.get("app") or {}).get("id") == ACTIONS_APP_ID
                      and c.get("external_id") == external]
-            if not owned:
-                continue
-            check = max(owned, key=lambda c: c["id"])
-            try:
-                saved = json.loads((check.get("output") or {}).get("text") or "")
-            except (ValueError, TypeError):
-                continue
-            if (not isinstance(saved, dict) or saved.get("version") != 1
-                    or saved.get("head") != prev_head
-                    or saved.get("patch_id") != current_patch_id):
-                continue
-            advance_floors(merged_floors, saved.get("disposition_floors") or {})
+            check = max(owned, key=lambda c: c["id"]) if owned else None
+            saved = None
+            if check is not None:
+                try:
+                    parsed = json.loads((check.get("output") or {}).get("text") or "")
+                except (ValueError, TypeError):
+                    parsed = None
+                if (isinstance(parsed, dict) and parsed.get("version") == 1
+                        and parsed.get("head") == prev_head
+                        and parsed.get("patch_id") == current_patch_id):
+                    saved = parsed
+                    advance_floors(merged_floors, saved.get("disposition_floors") or {})
             fb_ext = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}"
             fb_legacy = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}:"
             for fb in checks:
@@ -577,6 +578,7 @@ class GitHub:
                     continue
                 if (isinstance(fb_saved, dict) and fb_saved.get("version") == 1
                         and fb_saved.get("head") == prev_head
+                        and (saved is not None or fb_saved.get("patch_id") == current_patch_id)
                         and isinstance(fb_saved.get("disposition_floors"), dict)):
                     valid_fb_floors = {
                         k: v for k, v in fb_saved["disposition_floors"].items()
@@ -584,6 +586,8 @@ class GitHub:
                         and type(v) is int and v > 0
                     }
                     advance_floors(merged_floors, valid_fb_floors)
+            if saved is None:
+                continue
             entry = {
                 "source_head": prev_head,
                 "patch_id": current_patch_id,
@@ -591,17 +595,19 @@ class GitHub:
                 "proof": saved.get("proof"),
                 "inventory_digest": saved.get("inventory_digest"),
                 "review_digest": saved.get("review_digest"),
-                "disposition_floors": dict(merged_floors["disposition_floors"]),
+                "disposition_floors": {},
             }
             proof_obj = saved.get("proof")
-            if (check.get("conclusion") == "success" and isinstance(proof_obj, dict)
+            if (accepted is None and check.get("conclusion") == "success"
+                    and isinstance(proof_obj, dict)
                     and proof_obj.get("kind") in ("clean_codex", "verified_dispositions")):
-                return entry
-            if fallback is None:
+                accepted = entry
+            elif fallback is None:
                 fallback = entry
-        if fallback is not None:
-            fallback["disposition_floors"] = dict(merged_floors["disposition_floors"])
-        return fallback
+        selected = accepted if accepted is not None else fallback
+        if selected is not None:
+            selected["disposition_floors"] = dict(merged_floors["disposition_floors"])
+        return selected
 
     def call(self, path, data=None, method=None):
         payload = None if data is None else json.dumps(data).encode()
