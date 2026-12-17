@@ -58,14 +58,21 @@ Use a dedicated review workflow with no jobs depending on the native gate throug
 `needs`. GitHub reruns the selected job and its dependent jobs, so downstream
 build, publish, or deployment jobs must stay in separate workflows.
 
-Use strict up-to-date branch protection when `codex-cloud-review` is required. Base-branch pushes
-do not start this observer, so loose required checks cannot detect an unobserved
-base update.
-If a saved observation for the same head has a different base, acceptance fails
-and retains the original base across retries. Update the PR branch to a new head
-before relying on a review of the new diff. The structured marker does not report
-a reviewed base, so a same-head rereview cannot clear this observed base mismatch.
-The adapter cannot detect historical base changes that no observation recorded.
+Strict up-to-date branch protection is optional when `codex-cloud-review` is
+required. Acceptance binds to the reviewed PR head and target branch name
+(`base.ref`), not to a moving `base.sha`, so routine commits landing on `main`
+do not invalidate an already-reviewed PR or its maintainer dispositions.
+Retargeting a PR to a different base branch (`base.ref` change) fails closed
+unless the PR diff's canonical `git patch-id --stable` (plus binary blob SHAs)
+matches the previously observed diff.
+
+Across pure stack rebases or retargets (`H1 -> H2` with an identical canonical
+`git patch-id --stable` and binary blob set, no new Codex findings or failures,
+and all threads still resolved), verified acceptance (`clean_codex` or
+`verified_dispositions`) and prior disposition floors carry forward from the
+same PR's trusted `codex-review-evidence` check run. Any code edit, conflict
+resolution, or truncated (>299 file) compare diff fails closed and requires a
+fresh Codex review of the new head.
 
 Merge queues are unsupported. Do not configure this gate as a required merge-queue
 check. Reviews bind to a PR head and base, and do not attest the synthetic
@@ -285,8 +292,10 @@ Wait for the current Codex review to finish before posting decisions. Verify
 all findings, including older resolved threads. Post a new unedited reply after
 the latest review completion, summary update, and any change or non-decision follow-up
 to that finding, including human context. Decisions must also follow every bot
-review submission or update. Replies must bind the current head and base. A new commit or
-base revision requires new replies after its review completes. Clicking Resolve
+review submission or update. Replies bind the reviewed `Head` (`Base` is optional
+and advancing `main` SHAs on the same target branch do not invalidate them). A new
+commit with a changed diff requires fresh review and replies; a pure patch-id-equivalent
+stack rebase carries forward verified acceptance and dispositions automatically. Clicking Resolve
 alone is insufficient. A running or failed review, or an unresolved thread, cannot pass.
 Codex sets `has_unresolved_findings` only when a review completes, so resolving
 threads afterwards leaves it `true`. Decision acceptance therefore uses the live

@@ -53,13 +53,14 @@ class LifecycleTests(unittest.TestCase):
         for head in ("b" * 40, "c" * 40):
             self.assertEqual(gate.observe(state, sample(head=head, completed=True), 30)[0], "stale")
 
-    def test_retarget_or_base_revision_change_invalidates_acceptance(self):
+    def test_retarget_invalidates_without_matching_patch_id_while_same_branch_base_advance_keeps_acceptance(self):
         clean = sample(thumbs=["new"], summary="complete", completed=True)
-        for base in ({"ref": "release", "sha": "d" * 40},
-                     {"ref": "main", "sha": "e" * 40}):
-            state = gate.initialize(sample(), 0)
-            gate.observe(state, clean, 30)
-            self.assertEqual(gate.observe(state, clean | {"base": base}, 60)[0], "stale")
+        state = gate.initialize(sample(), 0)
+        gate.observe(state, clean, 30)
+        self.assertEqual(gate.observe(state, clean | {"base": {"ref": "release", "sha": "d" * 40}}, 60)[0], "stale")
+        state = gate.initialize(sample(), 0)
+        gate.observe(state, clean, 30)
+        self.assertEqual(gate.observe(state, clean | {"base": {"ref": "main", "sha": "e" * 40}}, 60)[0], "success")
 
     def test_restart_preserves_baseline_and_confirmation(self):
         state = gate.initialize(sample(), 0)

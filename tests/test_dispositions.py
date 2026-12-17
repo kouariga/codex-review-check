@@ -232,13 +232,19 @@ class DispositionTests(unittest.TestCase):
         first = self.decisions()[0]
         original = first['body']
         for changed in [original.replace('a' * 40, 'b' * 40),
-                        original.replace('main@', 'release@'), original.replace('d' * 40, 'c' * 40),
+                        original.replace('main@', 'release@'),
                         original.replace('Reason: Verified the fix against the code.', 'Reason: '),
                         original.split('Evidence:')[0], original + '\nHead: ' + 'a' * 40,
                         original.replace('Codex review: fixed', 'Codex review: resolved')]:
             with self.subTest(changed=changed):
                 first['body'] = changed
                 self.assertEqual(self.verdict()[2][0], 'pending')
+        # Advancing base SHA on the same target branch or omitting Base keeps the disposition valid.
+        for allowed in [original.replace('d' * 40, 'c' * 40),
+                        original.replace(f"Base: main@{'d' * 40}\n", '')]:
+            with self.subTest(allowed=allowed):
+                first['body'] = allowed
+                self.assertEqual(self.verdict()[2][0], 'success')
         first['body'] = original
         self.assertEqual(self.verdict()[2][0], 'success')
 
@@ -426,9 +432,9 @@ class DispositionTests(unittest.TestCase):
         self.resolved[14] = True
         self.assertEqual(self.verdict()[2][0], 'pending')
 
-    def test_new_head_or_base_rejects_replies_even_for_fresh_observer(self):
+    def test_new_head_or_base_ref_rejects_replies_while_same_branch_sha_advance_keeps_them(self):
         self.decisions()
-        for field, value in [('head', {'sha': 'f' * 40}), ('base', {'ref': 'main', 'sha': 'e' * 40})]:
+        for field, value in [('head', {'sha': 'f' * 40}), ('base', {'ref': 'release', 'sha': 'e' * 40})]:
             old = self.pr[field]
             self.pr[field] = value
             if field == 'head':
@@ -438,6 +444,10 @@ class DispositionTests(unittest.TestCase):
             self.pr[field] = old
             self.metadata['code_review']['commit_sha'] = 'a' * 40
             self.refresh_summary()
+        old_base = self.pr['base']
+        self.pr['base'] = {'ref': 'main', 'sha': 'e' * 40}
+        self.assertEqual(self.verdict()[2][0], 'success')
+        self.pr['base'] = old_base
 
     def test_stable_second_poll_and_reply_identity(self):
         self.decisions()

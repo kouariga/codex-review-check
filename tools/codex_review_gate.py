@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.request
 import urllib.error
@@ -48,6 +49,34 @@ def review_evidence(value):
 
 def base_identity(pr):
     return {"ref": pr["base"]["ref"], "sha": pr["base"]["sha"]}
+
+
+def compute_patch_id(diff_text):
+    if not isinstance(diff_text, str) or not diff_text.strip():
+        return None
+    proc = subprocess.run(
+        ["git", "patch-id", "--stable"],
+        input=diff_text.encode("utf-8"),
+        capture_output=True,
+        timeout=20,
+    )
+    if proc.returncode != 0:
+        return None
+    first = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    if not first:
+        return None
+    parts = first[0].split()
+    if not parts or not re.fullmatch(r"[0-9a-f]{40}", parts[0]):
+        return None
+    return parts[0]
+
+
+def base_compatible(expected_base, current_base, expected_patch_id=None, current_patch_id=None):
+    if not isinstance(expected_base, dict) or not isinstance(current_base, dict):
+        return False
+    if expected_base.get("ref") == current_base.get("ref"):
+        return True
+    return bool(expected_patch_id and current_patch_id and expected_patch_id == current_patch_id)
 
 
 def timestamp(value):
@@ -129,11 +158,15 @@ def parse_decision(body):
             fields[current] += "\n" + line
         else:
             raise ValueError("Unknown disposition field")
-    if (not {"Head", "Base", "Reason", "Evidence"}.issubset(fields)
+    if (not {"Head", "Reason", "Evidence"}.issubset(fields)
             or any(not fields[key].strip() for key in ("Reason", "Evidence"))
-            or not re.fullmatch(r"[0-9a-f]{40}", fields["Head"])
-            or not re.fullmatch(r".+@[0-9a-f]{40}", fields["Base"])):
+            or not re.fullmatch(r"[0-9a-f]{40}", fields["Head"])):
         raise ValueError("Incomplete disposition")
+    if "Base" in fields:
+        base_value = fields["Base"].strip()
+        if not base_value or not (re.fullmatch(r".+@[0-9a-f]{40}", base_value)
+                                  or re.fullmatch(r"[^\s@]+", base_value)):
+            raise ValueError("Malformed Base disposition field")
     return {"outcome": outcomes[lines[0]], **fields}
 
 
@@ -197,16 +230,22 @@ def structured_review(summary, head):
 
 
 def initialize(snapshot, now):
-    return {"version": 1, "head": snapshot["head"], "base": snapshot["base"], "started": now,
-            "candidate": None, "candidate_at": None}
+    state = {"version": 1, "head": snapshot["head"], "base": snapshot["base"], "started": now,
+             "candidate": None, "candidate_at": None}
+    if snapshot.get("patch_id"):
+        state["patch_id"] = snapshot["patch_id"]
+    return state
 
 
 def observe(state, snapshot, now):
     state.pop("proof", None)
     if snapshot["head"] != state["head"]:
         return "stale", "PR head changed; this observation cannot pass the new head"
-    if snapshot["base"] != state["base"]:
+    if not base_compatible(state["base"], snapshot["base"],
+                           state.get("patch_id"), snapshot.get("patch_id")):
         return "stale", "PR base changed; previous evidence cannot approve this diff"
+    if snapshot.get("patch_id") and not state.get("patch_id"):
+        state["patch_id"] = snapshot["patch_id"]
     if now - state["started"] >= TIMEOUT:
         return "failure", "Timed out without unambiguous current-head acceptance"
     structured = snapshot.get("structured")
@@ -224,13 +263,29 @@ def observe(state, snapshot, now):
         state.pop("review_active", None)
     if "manual_since" in state:
         state["review_since"] = max(state.get("review_since", float("-inf")), state.pop("manual_since"))
+    carried = snapshot.get("carried")
+    carried_usable = bool(
+        carried and carried.get("patch_id") and carried["patch_id"] == snapshot.get("patch_id")
+        and not snapshot.get("unresolved_threads", False)
+        and not snapshot["failed"]
+        and not (structured and structured["current_head"] and structured["failed"])
+        and not (structured and structured["current_head"] and structured["completed"]
+                 and (structured["has_findings"] or structured["unknown_findings"]))
+    )
     # Codex writes has_unresolved_findings only when a review completes, so resolving the
     # threads afterwards never clears it. Verified dispositions rely on live thread state instead.
-    review_finished = bool(structured and structured["current_head"] and structured["completed"]
-                           and not structured["unknown_findings"]
-                           and not structured["failed"] and snapshot["completed"] and not snapshot["failed"]
-                           and snapshot.get("review_completed", snapshot["completed"])
-                           and not snapshot.get("unresolved_threads", False))
+    current_head_finished = bool(structured and structured["current_head"] and structured["completed"]
+                                 and not structured["unknown_findings"]
+                                 and not structured["failed"] and snapshot["completed"] and not snapshot["failed"]
+                                 and snapshot.get("review_completed", snapshot["completed"])
+                                 and not snapshot.get("unresolved_threads", False))
+    carried_head_finished = bool(
+        carried_usable and structured and not structured["current_head"]
+        and structured["completed"] and not structured["unknown_findings"]
+        and not structured["failed"]
+        and all(review["commit_sha"] == carried["source_head"] for review in structured["reviews"].values())
+    )
+    review_finished = current_head_finished or carried_head_finished
     lifecycle_valid = review_finished and not structured["unresolved"]
     findings = (list(snapshot.get("findings", []))
                 + [review["id"] for review in snapshot.get("review_findings", [])]
@@ -238,7 +293,12 @@ def observe(state, snapshot, now):
     proof = None
     if lifecycle_valid and structured["clean"] and not findings:
         proof = {"kind": "clean_codex", "digest": structured["digest"]}
+        if carried_head_finished and not current_head_finished:
+            proof["carried_from"] = carried["source_head"]
+            proof["patch_id"] = carried["patch_id"]
     dispositions = snapshot.get("dispositions", {})
+    if carried:
+        advance_floors(state, carried.get("disposition_floors"))
     advance_floors(state, {key: value["id"] for key, value in dispositions.items()})
     keys = {item["key"] for item in snapshot.get("inventory", [])}
     verified = bool(keys) and keys == set(dispositions) and all(
@@ -250,6 +310,19 @@ def observe(state, snapshot, now):
                     "author": dispositions[key]["author"], "digest": dispositions[key]["digest"]}
                    for key in sorted(dispositions)]
         proof = {"kind": "verified_dispositions", "replies": replies, "digest": digest(replies)}
+        if carried_head_finished and not current_head_finished:
+            proof["carried_from"] = carried["source_head"]
+            proof["patch_id"] = carried["patch_id"]
+    if (proof is None and carried_usable and carried.get("conclusion") == "success"
+            and isinstance(carried.get("proof"), dict)
+            and carried.get("inventory_digest") is not None
+            and snapshot.get("inventory_digest") == carried.get("inventory_digest")):
+        prior_proof = copy.deepcopy(carried["proof"])
+        if prior_proof.get("kind") == "clean_codex" and not findings:
+            proof = prior_proof | {"carried_from": carried["source_head"], "patch_id": carried["patch_id"]}
+        elif (prior_proof.get("kind") == "verified_dispositions"
+              and bool(keys) and carried.get("dispositions_preserved") is True):
+            proof = prior_proof | {"carried_from": carried["source_head"], "patch_id": carried["patch_id"]}
     if proof is None:
         state["candidate"] = state["candidate_at"] = None
         reason = "Review result unavailable; waiting for explicit current-head structured metadata"
@@ -266,15 +339,21 @@ def observe(state, snapshot, now):
         if (structured and structured["current_head"] and structured["failed"]) or snapshot["failed"]:
             return "failure", "Codex review failed; no automatic retry is requested"
         return "pending", reason
-    evidence = [snapshot["head"], snapshot["base"], proof,
+    evidence = [snapshot["head"], proof,
                 snapshot.get("review_digest"), snapshot.get("inventory_digest")]
     candidate = digest(evidence)
     state["proof"] = proof
+    if snapshot.get("inventory_digest") is not None:
+        state["inventory_digest"] = snapshot["inventory_digest"]
     if state["candidate"] != candidate:
         state["candidate"], state["candidate_at"] = candidate, now
         return "pending", "Acceptance proof observed; confirming again after 30 seconds"
     if now - state["candidate_at"] < INTERVAL:
         return "pending", "Waiting for the second stable observation"
+    if proof.get("carried_from"):
+        return "success", ("Clean Codex approval carried forward across patch-equivalent rebase"
+                           if proof["kind"] == "clean_codex"
+                           else "Verified feedback handling carried forward across patch-equivalent rebase")
     return "success", ("Clean Codex approval confirmed on current head" if proof["kind"] == "clean_codex"
                        else "Feedback handling verified by maintainer attestation")
 
@@ -289,6 +368,162 @@ class GitHub:
             raise ValueError("Invalid repository")
         self.token, self.repo = token, repo
         self.cache = {}
+        self.text_cache = {}
+
+    def call_text(self, path, accept="application/vnd.github.v3.diff"):
+        cache_key = (path, accept)
+        req = urllib.request.Request("https://api.github.com/" + path, method="GET",
+                                     headers={"Authorization": "Bearer " + self.token,
+                                              "Accept": accept,
+                                              "X-GitHub-Api-Version": "2022-11-28"})
+        cached = self.text_cache.get(cache_key)
+        if cached:
+            req.add_header("If-None-Match", cached[0])
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                text = response.read().decode("utf-8", errors="replace")
+                if response.headers.get("ETag"):
+                    self.text_cache[cache_key] = (response.headers["ETag"], text)
+                return text
+        except urllib.error.HTTPError as error:
+            if error.code == 304 and cached:
+                return cached[1]
+            if error.code in (403, 429):
+                raise APIBlocked("GitHub denied or rate-limited this run; no retries") from None
+            raise
+
+    def pr_patch_id(self, base_sha, head_sha):
+        if (not isinstance(base_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+                or not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha)):
+            return None
+        try:
+            compare = self.repo_call(f"compare/{base_sha}...{head_sha}")
+        except APIBlocked:
+            raise
+        except Exception:
+            return None
+        if not isinstance(compare, dict):
+            return None
+        files = compare.get("files")
+        if not isinstance(files, list) or not files or len(files) >= 300:
+            return None
+        binary_blobs = []
+        for entry in files:
+            if not isinstance(entry, dict):
+                return None
+            if "patch" not in entry and entry.get("status") != "removed":
+                blob_sha = entry.get("sha")
+                if not isinstance(blob_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", blob_sha):
+                    return None
+                binary_blobs.append([entry.get("filename"), entry.get("status"),
+                                     entry.get("previous_filename"), blob_sha])
+        try:
+            diff_text = self.call_text(f"repos/{self.repo}/compare/{base_sha}...{head_sha}",
+                                       "application/vnd.github.v3.diff")
+        except APIBlocked:
+            raise
+        except Exception:
+            return None
+        pid = compute_patch_id(diff_text)
+        if not pid:
+            return None
+        if binary_blobs:
+            return f"v1:{pid}:{digest(sorted(binary_blobs))}"
+        return f"v1:{pid}"
+
+    def force_push_ancestors(self, number, head):
+        owner, name = self.repo.split("/")
+        query = """query($owner:String!,$name:String!,$number:Int!) {
+          repository(owner:$owner,name:$name) { pullRequest(number:$number) {
+            timelineItems(last:50, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) {
+              nodes { ... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } }
+            }
+          } }
+        }"""
+        try:
+            response = self.call("graphql", {"query": query, "variables": {
+                "owner": owner, "name": name, "number": number}})
+        except APIBlocked:
+            raise
+        except Exception:
+            return []
+        if not isinstance(response, dict) or response.get("errors"):
+            return []
+        try:
+            nodes = response["data"]["repository"]["pullRequest"]["timelineItems"]["nodes"]
+        except (KeyError, TypeError):
+            return []
+        if not isinstance(nodes, list):
+            return []
+        ancestors = []
+        by_after = {}
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            before = (node.get("beforeCommit") or {}).get("oid")
+            after = (node.get("afterCommit") or {}).get("oid")
+            if (isinstance(before, str) and re.fullmatch(r"[0-9a-f]{40}", before)
+                    and isinstance(after, str) and re.fullmatch(r"[0-9a-f]{40}", after)):
+                by_after[after] = before
+        cursor = head
+        seen = {head}
+        while cursor in by_after:
+            prev = by_after[cursor]
+            if prev in seen:
+                break
+            seen.add(prev)
+            ancestors.append(prev)
+            cursor = prev
+        return ancestors
+
+    def carried_evidence(self, number, head, current_patch_id, structured, reviews):
+        if not current_patch_id:
+            return None
+        candidates = []
+        if structured and isinstance(structured.get("reviews"), dict):
+            code_sha = (structured["reviews"].get("code_review") or {}).get("commit_sha")
+            if isinstance(code_sha, str) and re.fullmatch(r"[0-9a-f]{40}", code_sha) and code_sha != head:
+                candidates.append(code_sha)
+        for sha in self.force_push_ancestors(number, head):
+            if sha != head and sha not in candidates:
+                candidates.append(sha)
+        for review in sorted((r for r in reviews if bot(r)), key=lambda r: r.get("id", 0), reverse=True):
+            sha = review.get("commit_id")
+            if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) and sha != head and sha not in candidates:
+                candidates.append(sha)
+        for prev_head in candidates[:5]:
+            external = f"codex-gate-v1:{self.repo}:{number}:{prev_head}"
+            try:
+                checks = self.pages(f"commits/{prev_head}/check-runs?filter=all", "check_runs")
+            except APIBlocked:
+                raise
+            except Exception:
+                continue
+            owned = [c for c in checks
+                     if c.get("name") == EVIDENCE_CHECK
+                     and (c.get("app") or {}).get("id") == ACTIONS_APP_ID
+                     and c.get("external_id") == external]
+            if not owned:
+                continue
+            check = max(owned, key=lambda c: c["id"])
+            try:
+                saved = json.loads((check.get("output") or {}).get("text") or "")
+            except (ValueError, TypeError):
+                continue
+            if (not isinstance(saved, dict) or saved.get("version") != 1
+                    or saved.get("head") != prev_head
+                    or saved.get("patch_id") != current_patch_id):
+                continue
+            return {
+                "source_head": prev_head,
+                "patch_id": current_patch_id,
+                "conclusion": check.get("conclusion"),
+                "proof": saved.get("proof"),
+                "inventory_digest": saved.get("inventory_digest"),
+                "review_digest": saved.get("review_digest"),
+                "disposition_floors": saved.get("disposition_floors", {}),
+            }
+        return None
 
     def call(self, path, data=None, method=None):
         payload = None if data is None else json.dumps(data).encode()
@@ -446,9 +681,10 @@ class GitHub:
                 and "editor" in node and node["editor"] is None)
 
     def finding_dispositions(self, comments, inline, head, base, inventory,
-                             review_completed, summary_updated, reviews):
+                             review_completed, summary_updated, reviews, *, valid_heads=None, allow_base_retarget=False):
         candidates = {}
         permissions = {}
+        allowed_heads = set(valid_heads) if valid_heads else {head}
         keys = {item["key"] for item in inventory}
         for comment, is_inline in [(c, True) for c in inline] + [(c, False) for c in comments]:
             if is_inline and not comment.get("in_reply_to_id"):
@@ -481,12 +717,20 @@ class GitHub:
                 evidence += [review for review in reviews if bot(review)]
                 changed = [max(timestamp(row[field]) for field in ("updated_at", "submitted_at", "created_at")
                                if row.get(field)) for row in evidence]
-                decision["valid"] = (value["Head"] == head
-                    and value["Base"] == base["ref"] + "@" + base["sha"]
-                    and ("Finding" not in value if "root" in item else value.get("Finding") == key)
+                unedited = self.disposition_unedited(newest)
+                decision["unedited"] = unedited
+                base_ref_ok = True
+                if "Base" in value:
+                    declared_ref = value["Base"].strip().split("@", 1)[0]
+                    base_ref_ok = declared_ref == base["ref"] or allow_base_retarget
+                decision["head_match"] = value["Head"] in allowed_heads and base_ref_ok
+                decision["finding_match"] = ("Finding" not in value if "root" in item else value.get("Finding") == key)
+                decision["after_findings"] = decision["created"] > max(changed)
+                decision["valid"] = (decision["head_match"]
+                    and decision["finding_match"]
                     and review_completed
                     and decision["created"] > max(changed + [timestamp(summary_updated)])
-                    and self.disposition_unedited(newest))
+                    and unedited)
             except (KeyError, TypeError, ValueError):
                 pass
         return result
@@ -565,21 +809,53 @@ class GitHub:
         inventory_digest = digest(inventory)
         review_digest = digest([review_evidence(r) for r in
                                 sorted((r for r in reviews if bot(r)), key=lambda r: r["id"])])
-        dispositions = self.finding_dispositions(comments, inline, head, base_identity(pr),
-                                                  inventory, completed, summary.get("updated_at"), reviews)
+        patch_id = self.pr_patch_id(pr["base"]["sha"], head)
+        carried = self.carried_evidence(number, head, patch_id, structured, reviews)
+        carried_completed = bool(
+            carried and structured and not structured["current_head"] and structured["completed"]
+            and not structured["failed"] and not structured["unknown_findings"]
+            and all(review["commit_sha"] == carried["source_head"] for review in structured["reviews"].values())
+        )
+        valid_heads = {head} | ({carried["source_head"]} if carried else set())
+        dispositions = self.finding_dispositions(
+            comments, inline, head, base_identity(pr), inventory,
+            completed or carried_completed, summary.get("updated_at"), reviews,
+            valid_heads=valid_heads, allow_base_retarget=bool(carried),
+        )
+        if carried and isinstance(carried.get("proof"), dict) and carried["proof"].get("kind") == "verified_dispositions":
+            expected_replies = {row["finding"]: row for row in carried["proof"].get("replies", [])
+                                if isinstance(row, dict) and "finding" in row}
+            keys = {item["key"] for item in inventory}
+            carried["dispositions_preserved"] = bool(keys) and keys == set(expected_replies) == set(dispositions) and all(
+                dispositions[key]["id"] == expected_replies[key]["id"]
+                and dispositions[key]["author"] == expected_replies[key]["author"]
+                and dispositions[key]["digest"] == expected_replies[key]["digest"]
+                and dispositions[key].get("unedited") is True
+                and dispositions[key].get("head_match") is True
+                and dispositions[key].get("finding_match") is True
+                and dispositions[key].get("after_findings") is True
+                for key in keys
+            )
         after = self.repo_call(f"pulls/{number}")
-        if (after["head"]["sha"] != head or base_identity(after) != base_identity(pr)
+        after_patch_id = patch_id if after["base"]["ref"] == pr["base"]["ref"] else self.pr_patch_id(after["base"]["sha"], head)
+        if (after["head"]["sha"] != head
+                or not base_compatible(base_identity(pr), base_identity(after), patch_id, after_patch_id)
                 or after["state"] != "open" or after["draft"]):
             raise ValueError("PR changed during evidence collection")
-        return {"head": head, "base": base_identity(pr),
-                "summary": digest([summary.get("id"), body, summary.get("updated_at")]),
-                "completed": completed, "review_completed": completed,
-                "failed": bool(structured and structured["current_head"] and structured["failed"]),
-                "structured": structured,
-                "findings": findings, "review_findings": review_findings,
-                "inventory": inventory, "inventory_digest": inventory_digest, "review_digest": review_digest,
-                "unresolved_threads": any(not threads[root] for root in root_ids),
-                "dispositions": dispositions}
+        result = {"head": head, "base": base_identity(pr),
+                  "summary": digest([summary.get("id"), body, summary.get("updated_at")]),
+                  "completed": completed, "review_completed": completed,
+                  "failed": bool(structured and structured["current_head"] and structured["failed"]),
+                  "structured": structured,
+                  "findings": findings, "review_findings": review_findings,
+                  "inventory": inventory, "inventory_digest": inventory_digest, "review_digest": review_digest,
+                  "unresolved_threads": any(not threads[root] for root in root_ids),
+                  "dispositions": dispositions}
+        if patch_id:
+            result["patch_id"] = patch_id
+        if carried:
+            result["carried"] = carried
+        return result
 
 
 
@@ -610,15 +886,18 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
     external = f"codex-gate-v1:{api.repo}:{number}:{head}"
     checks = api.pages(f"commits/{head}/check-runs?filter=all", "check_runs")
     event_floors = {"disposition_floors": dict(getattr(api, "disposition_floors", {}))}
-    feedback_external = f"codex-feedback-v1:{api.repo}:{number}:{head}:{digest(base)}"
+    feedback_external = f"codex-feedback-v1:{api.repo}:{number}:{head}"
+    legacy_feedback_prefix = f"codex-feedback-v1:{api.repo}:{number}:{head}:"
     for check in checks:
+        ext_id = check.get("external_id") or ""
         if (check.get("name") != FEEDBACK_CHECK or check.get("head_sha") != head
                 or (check.get("app") or {}).get("id") != ACTIONS_APP_ID
-                or check.get("external_id") != feedback_external):
+                or (ext_id != feedback_external and not ext_id.startswith(legacy_feedback_prefix))):
             continue
         saved = json.loads(check["output"]["text"])
         if (not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1
-                or saved.get("head") != head or saved.get("base") != base
+                or saved.get("head") != head
+                or (isinstance(saved.get("base"), dict) and saved["base"].get("ref") != base["ref"])
                 or check.get("status") != "completed" or check.get("conclusion") != "neutral"
                 or not isinstance(saved.get("disposition_floors"), dict)
                 or any(not isinstance(key, str) or not re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", key)
@@ -651,7 +930,8 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
             state["started"] = now
             state["candidate"] = state["candidate_at"] = None
         # Preserve success only while its exact evidence still agrees.
-        if state.get("base") != base:
+        current_patch_id = api.pr_patch_id(base["sha"], head) if hasattr(api, "pr_patch_id") else None
+        if not base_compatible(state.get("base"), base, state.get("patch_id"), current_patch_id):
             state.pop("proof", None)
             state["candidate"] = state["candidate_at"] = None
         elif check["conclusion"] == "success":
@@ -663,7 +943,10 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
                 status, reason = observe(renewed, snapshot, now)
                 if status == "success" and original_proof == renewed.get("proof"):
                     current = api.repo_call(f"pulls/{number}")
-                    if (current["head"]["sha"] == head and base_identity(current) == base
+                    final_patch_id = (snapshot.get("patch_id") if current["base"]["ref"] == base["ref"]
+                                      else (api.pr_patch_id(current["base"]["sha"], head) if hasattr(api, "pr_patch_id") else None))
+                    if (current["head"]["sha"] == head
+                            and base_compatible(base, base_identity(current), snapshot.get("patch_id"), final_patch_id)
                             and current["state"] == "open" and not current["draft"]):
                         return True
             except APIBlocked:
@@ -689,7 +972,8 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
                               "output": {"title": "Observing Codex review", "summary": "Persisted Codex review observation",
                                          "text": json.dumps(state)}})
         check_id = check["id"]
-    if state.get("base") != base:
+    current_patch_id = api.pr_patch_id(base["sha"], head) if hasattr(api, "pr_patch_id") else None
+    if not base_compatible(state.get("base"), base, state.get("patch_id"), current_patch_id):
         publish(api, check_id, state, "stale",
                 "PR base changed at the same head; update the PR branch before acceptance")
         return False
@@ -697,7 +981,10 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
         try:
             snapshot = api.snapshot(number)
             state.pop("unavailable", None)
-            if snapshot["head"] != head or snapshot["base"] != base:
+            if (snapshot["head"] != head
+                    or not base_compatible(base, snapshot["base"],
+                                           state.get("patch_id") or current_patch_id,
+                                           snapshot.get("patch_id"))):
                 state.pop("proof", None)
                 status, reason = "stale", "PR head or base changed; observation stopped"
             else:
@@ -716,7 +1003,10 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
                 status, reason = observe(state, snapshot, clock())
             if status == "success":
                 current = api.repo_call(f"pulls/{number}")
-                if (current["head"]["sha"] != head or base_identity(current) != base
+                final_patch_id = (snapshot.get("patch_id") if current["base"]["ref"] == base["ref"]
+                                  else (api.pr_patch_id(current["base"]["sha"], head) if hasattr(api, "pr_patch_id") else None))
+                if (current["head"]["sha"] != head
+                        or not base_compatible(base, base_identity(current), snapshot.get("patch_id"), final_patch_id)
                         or current["state"] != "open" or current["draft"]):
                     state.pop("proof", None)
                     status, reason = "stale", "PR changed before acceptance publication"
@@ -746,7 +1036,7 @@ def persist_disposition_floors(api, number, head, base):
         return
     state = {"version": 1, "head": head, "base": base, "disposition_floors": floors}
     marker = api.repo_call("check-runs", {"name": FEEDBACK_CHECK, "head_sha": head,
-                  "external_id": f"codex-feedback-v1:{api.repo}:{number}:{head}:{digest(base)}",
+                  "external_id": f"codex-feedback-v1:{api.repo}:{number}:{head}",
                   "status": "completed", "conclusion": "neutral",
                   "output": {"title": "Authorized feedback changed",
                              "summary": "Decision history retained for required review reruns.",
@@ -762,7 +1052,7 @@ def rerun_required_job(api, number, job_name, workflow_path, clock=time.time, sl
         observed_after = max(observed_after, marker_time)
     started = clock()
     while True:
-        if pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != head or base_identity(pr) != base:
+        if pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != head or pr["base"]["ref"] != base["ref"]:
             return False
         checks = api.pages(f"commits/{head}/check-runs?filter=all", "check_runs")
         for check in sorted(checks, key=lambda row: row["id"], reverse=True):
@@ -783,7 +1073,7 @@ def rerun_required_job(api, number, job_name, workflow_path, clock=time.time, sl
             if (workflow.get("id") != run_id or workflow.get("event") != "pull_request_target"
                     or (workflow.get("path") or "").partition("@")[0] != workflow_path
                     or not any(row.get("number") == number and (row.get("head") or {}).get("sha") == head
-                               and all((row.get("base") or {}).get(key) == value for key, value in base.items())
+                               and (row.get("base") or {}).get("ref") == base["ref"]
                                for row in workflow.get("pull_requests", []))):
                 continue
             try:
@@ -796,7 +1086,7 @@ def rerun_required_job(api, number, job_name, workflow_path, clock=time.time, sl
             if job.get("status") == "completed" and workflow.get("status") == "completed":
                 current = api.repo_call(f"pulls/{number}")
                 if (current["state"] != "open" or current["draft"]
-                        or current["head"]["sha"] != head or base_identity(current) != base):
+                        or current["head"]["sha"] != head or current["base"]["ref"] != base["ref"]):
                     return False
                 try:
                     api.repo_call(f"actions/jobs/{job_id}/rerun", {}, "POST")
