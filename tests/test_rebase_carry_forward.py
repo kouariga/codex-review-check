@@ -641,3 +641,32 @@ class RebaseCarryForwardTests(unittest.TestCase):
         self.assertIsNotNone(carried)
         self.assertEqual(carried["source_head"], h1)
         self.assertEqual(carried["disposition_floors"]["inline:11"], 999)
+        self.assertIn(h2, carried["equivalent_heads"])
+
+    def test_intermediate_equivalent_head_failure_blocks_carried_approval(self):
+        h1, h2, h3 = "a" * 40, "b" * 40, "c" * 40
+        pid = "v1:" + "f" * 40
+        structured = {
+            "comment_id": 1,
+            "reviews": {
+                "code_review": {"commit_sha": h3, "status": "running",
+                                "has_any_findings": None, "has_unresolved_findings": None},
+                "security_review": {"commit_sha": h2, "status": "failed",
+                                    "has_any_findings": None, "has_unresolved_findings": None},
+            },
+            "digest": "h3-running-h2-sec-failed",
+            "current_head": False, "completed": False, "failed": True,
+            "unresolved": False, "unknown_findings": True, "has_findings": False, "clean": False,
+        }
+        carried = {
+            "source_head": h1, "patch_id": pid, "conclusion": "success",
+            "proof": {"kind": "clean_codex", "digest": "clean-h1"},
+            "inventory_digest": "empty-inv",
+            "equivalent_heads": [h2, h1],
+        }
+        snap = sample(head=h3, completed=False, structured=structured) | {
+            "patch_id": pid, "inventory_digest": "empty-inv", "carried": carried,
+        }
+        state = gate.initialize(snap, 0)
+        self.assertEqual(gate.observe(state, snap, 0)[0], "pending")
+        self.assertEqual(gate.observe(state, snap, 30)[0], "pending")

@@ -274,6 +274,7 @@ def observe(state, snapshot, now):
     watched_heads = {state["head"]}
     if carried:
         watched_heads.add(carried["source_head"])
+        watched_heads.update(carried.get("equivalent_heads") or ())
         if isinstance(carried.get("proof"), dict) and carried["proof"].get("origin_head"):
             watched_heads.add(carried["proof"]["origin_head"])
     any_current_head_failed = any(
@@ -537,6 +538,7 @@ class GitHub:
             if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha) and sha != head and sha not in candidates:
                 candidates.append(sha)
         merged_floors = {"disposition_floors": {}}
+        equivalent_heads = []
         accepted = None
         fallback = None
         for prev_head in candidates[:5]:
@@ -562,6 +564,8 @@ class GitHub:
                         and parsed.get("head") == prev_head
                         and parsed.get("patch_id") == current_patch_id):
                     saved = parsed
+                    if prev_head not in equivalent_heads:
+                        equivalent_heads.append(prev_head)
                     advance_floors(merged_floors, saved.get("disposition_floors") or {})
             fb_ext = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}"
             fb_legacy = f"codex-feedback-v1:{self.repo}:{number}:{prev_head}:"
@@ -580,6 +584,8 @@ class GitHub:
                         and fb_saved.get("head") == prev_head
                         and (saved is not None or fb_saved.get("patch_id") == current_patch_id)
                         and isinstance(fb_saved.get("disposition_floors"), dict)):
+                    if prev_head not in equivalent_heads:
+                        equivalent_heads.append(prev_head)
                     valid_fb_floors = {
                         k: v for k, v in fb_saved["disposition_floors"].items()
                         if isinstance(k, str) and re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", k)
@@ -596,6 +602,7 @@ class GitHub:
                 "inventory_digest": saved.get("inventory_digest"),
                 "review_digest": saved.get("review_digest"),
                 "disposition_floors": {},
+                "equivalent_heads": [],
             }
             proof_obj = saved.get("proof")
             if (accepted is None and check.get("conclusion") == "success"
@@ -607,6 +614,7 @@ class GitHub:
         selected = accepted if accepted is not None else fallback
         if selected is not None:
             selected["disposition_floors"] = dict(merged_floors["disposition_floors"])
+            selected["equivalent_heads"] = list(equivalent_heads)
         return selected
 
     def call(self, path, data=None, method=None):
