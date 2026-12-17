@@ -365,3 +365,104 @@ class RebaseCarryForwardTests(unittest.TestCase):
             ok = gate.run(api, 1, lambda: now[0], lambda s: now.__setitem__(0, now[0] + s), expected_head=h1)
         self.assertTrue(ok)
         self.assertEqual(json.loads(api.check["output"]["text"])["disposition_floors"]["inline:11"], 202)
+
+    def test_raw_non_utf8_bytes_preserve_distinct_patch_ids(self):
+        diff_a = b"diff --git a/a.py b/a.py\nindex 111..222 100644\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 'caf\xe9'\n"
+        diff_b = b"diff --git a/a.py b/a.py\nindex 111..333 100644\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 'caf\xe8'\n"
+        pid_a = gate.compute_patch_id(diff_a)
+        pid_b = gate.compute_patch_id(diff_b)
+        self.assertIsNotNone(pid_a)
+        self.assertIsNotNone(pid_b)
+        self.assertNotEqual(pid_a, pid_b)
+
+    def test_multi_hop_rebase_preserves_original_disposition_head_binding(self):
+        h1, h2, h3 = "a" * 40, "b" * 40, "c" * 40
+        pid = "v1:" + "1" * 40
+        fixture = DispositionTests()
+        fixture.setUp()
+        fixture.decisions()
+        fixture.api.pr_patch_id = mock.Mock(return_value=pid)
+        fixture.api.force_push_ancestors = mock.Mock(return_value=[])
+        snap_h1 = fixture.api.snapshot(1)
+        state_h1, _, second_h1 = fixture.verdict(snap_h1)
+        self.assertEqual(second_h1[0], "success")
+        h1_evidence = {
+            "id": 601, "name": gate.EVIDENCE_CHECK, "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID}, "conclusion": "success",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps(state_h1)},
+        }
+
+        # Hop 1: H1 -> H2
+        fixture.pr["head"]["sha"] = h2
+        fixture.metadata["code_review"] = {
+            "commit_sha": h2, "status": "running",
+            "has_any_findings": None, "has_unresolved_findings": None,
+        }
+        fixture.refresh_summary(status="Running", completion=120)
+        fixture.comments[0]["updated_at"] = iso(125)
+        fixture.api.force_push_ancestors = mock.Mock(return_value=[h1])
+        orig_pages = fixture.api.pages
+        fixture.api.pages = lambda path, key=None: (
+            [h1_evidence] if path == f"commits/{h1}/check-runs?filter=all" else orig_pages(path)
+        )
+        state_h2, _, second_h2 = fixture.verdict()
+        self.assertEqual(second_h2[0], "success")
+        self.assertEqual(state_h2["proof"]["origin_head"], h1)
+        h2_evidence = {
+            "id": 602, "name": gate.EVIDENCE_CHECK, "head_sha": h2,
+            "app": {"id": gate.ACTIONS_APP_ID}, "conclusion": "success",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h2}",
+            "output": {"text": json.dumps(state_h2)},
+        }
+
+        # Hop 2: H2 -> H3 (replies still declare Head: H1)
+        fixture.pr["head"]["sha"] = h3
+        fixture.metadata["code_review"]["commit_sha"] = h3
+        fixture.refresh_summary(status="Running", completion=130)
+        fixture.comments[0]["updated_at"] = iso(135)
+        fixture.api.force_push_ancestors = mock.Mock(return_value=[h2, h1])
+        fixture.api.pages = lambda path, key=None: (
+            [h2_evidence] if path == f"commits/{h2}/check-runs?filter=all"
+            else ([h1_evidence] if path == f"commits/{h1}/check-runs?filter=all" else orig_pages(path))
+        )
+        state_h3, _, second_h3 = fixture.verdict()
+        self.assertEqual(second_h3[0], "success")
+        self.assertEqual(state_h3["proof"]["origin_head"], h1)
+        self.assertEqual(state_h3["proof"]["carried_from"], h2)
+
+    def test_same_head_patch_equivalent_retarget_keeps_existing_base_dispositions(self):
+        h1 = "a" * 40
+        pid = "v1:" + "0" * 40
+        fixture = DispositionTests()
+        fixture.setUp()
+        fixture.pr["base"] = {"ref": "feat-1", "sha": "1" * 40}
+        # Decisions written against feat-1 before retargeting to main.
+        for index, item in enumerate(fixture.api.snapshot(1)["inventory"]):
+            body = (f"Codex review: fixed\nHead: {h1}\nBase: feat-1@{'1' * 40}\n"
+                    + (f"Finding: {item['key']}\n" if not item["key"].startswith("inline:") else "")
+                    + "Reason: Verified.\nEvidence: Test passed.")
+            comment = {"id": 201 + index, "node_id": f"Decision_{201 + index}",
+                       "user": copy.deepcopy(fixture.user), "created_at": iso(110),
+                       "updated_at": iso(110), "body": body}
+            if item["key"].startswith("inline:"):
+                comment["in_reply_to_id"] = int(item["key"].split(":")[1])
+                fixture.inline.append(comment)
+            else:
+                fixture.comments.append(comment)
+        saved_same_head = {
+            "id": 700, "name": gate.EVIDENCE_CHECK, "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID}, "conclusion": "success",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps({
+                "version": 1, "head": h1, "base": {"ref": "feat-1", "sha": "1" * 40},
+                "patch_id": pid,
+            })},
+        }
+        fixture.pr["base"] = {"ref": "main", "sha": "2" * 40}
+        fixture.api.pr_patch_id = mock.Mock(return_value=pid)
+        orig_pages = fixture.api.pages
+        fixture.api.pages = lambda path, key=None: (
+            [saved_same_head] if path == f"commits/{h1}/check-runs?filter=all" else orig_pages(path)
+        )
+        self.assertEqual(fixture.verdict()[2][0], "success")

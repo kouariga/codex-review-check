@@ -84,12 +84,18 @@ jobs:
               return {"ref": pr["base"]["ref"], "sha": pr["base"]["sha"]}
 
 
-          def compute_patch_id(diff_text):
-              if not isinstance(diff_text, str) or not diff_text.strip():
+          def compute_patch_id(diff_data):
+              if isinstance(diff_data, str):
+                  raw = diff_data.encode("utf-8")
+              elif isinstance(diff_data, (bytes, bytearray)):
+                  raw = bytes(diff_data)
+              else:
+                  return None
+              if not raw.strip():
                   return None
               proc = subprocess.run(
                   ["git", "patch-id", "--verbatim"],
-                  input=diff_text.encode("utf-8"),
+                  input=raw,
                   capture_output=True,
                   timeout=20,
               )
@@ -365,13 +371,15 @@ jobs:
                       and snapshot.get("inventory_digest") == carried.get("inventory_digest")):
                   prior_proof = copy.deepcopy(carried["proof"])
                   if prior_proof.get("kind") == "clean_codex" and not findings:
-                      proof = prior_proof | {"carried_from": carried["source_head"], "patch_id": carried["patch_id"]}
+                      origin = prior_proof.get("origin_head") or prior_proof.get("carried_from") or carried["source_head"]
+                      proof = prior_proof | {"carried_from": carried["source_head"], "origin_head": origin, "patch_id": carried["patch_id"]}
                   elif (prior_proof.get("kind") == "verified_dispositions"
                         and bool(keys) and carried.get("dispositions_preserved") is True
                         and all(key in dispositions
                                 and dispositions[key]["id"] == state["disposition_floors"].get(key)
                                 for key in keys)):
-                      proof = prior_proof | {"carried_from": carried["source_head"], "patch_id": carried["patch_id"]}
+                      origin = prior_proof.get("origin_head") or prior_proof.get("carried_from") or carried["source_head"]
+                      proof = prior_proof | {"carried_from": carried["source_head"], "origin_head": origin, "patch_id": carried["patch_id"]}
               if proof is None:
                   state["candidate"] = state["candidate_at"] = None
                   reason = "Review result unavailable; waiting for explicit current-head structured metadata"
@@ -430,10 +438,10 @@ jobs:
                       req.add_header("If-None-Match", cached[0])
                   try:
                       with urllib.request.urlopen(req, timeout=20) as response:
-                          text = response.read().decode("utf-8", errors="replace")
+                          raw = response.read()
                           if response.headers.get("ETag"):
-                              self.text_cache[cache_key] = (response.headers["ETag"], text)
-                          return text
+                              self.text_cache[cache_key] = (response.headers["ETag"], raw)
+                          return raw
                   except urllib.error.HTTPError as error:
                       if error.code == 304 and cached:
                           return cached[1]
@@ -729,8 +737,38 @@ jobs:
                           and "lastEditedAt" in node and node["lastEditedAt"] is None
                           and "editor" in node and node["editor"] is None)
 
+              def same_head_equivalent_base_refs(self, number, head, current_patch_id):
+                  if not current_patch_id:
+                      return set()
+                  external = f"codex-gate-v1:{self.repo}:{number}:{head}"
+                  try:
+                      checks = self.pages(f"commits/{head}/check-runs?filter=all", "check_runs")
+                  except APIBlocked:
+                      raise
+                  except Exception:
+                      return set()
+                  refs = set()
+                  for check in checks:
+                      if (check.get("name") != EVIDENCE_CHECK
+                              or (check.get("app") or {}).get("id") != ACTIONS_APP_ID
+                              or check.get("external_id") != external):
+                          continue
+                      try:
+                          saved = json.loads((check.get("output") or {}).get("text") or "")
+                      except (ValueError, TypeError):
+                          continue
+                      if (isinstance(saved, dict) and saved.get("version") == 1
+                              and saved.get("head") == head
+                              and saved.get("patch_id") == current_patch_id
+                              and isinstance(saved.get("base"), dict)
+                              and isinstance(saved["base"].get("ref"), str)
+                              and saved["base"]["ref"]):
+                          refs.add(saved["base"]["ref"])
+                  return refs
+
               def finding_dispositions(self, comments, inline, head, base, inventory,
-                                       review_completed, summary_updated, reviews, *, valid_heads=None, allow_base_retarget=False):
+                                       review_completed, summary_updated, reviews, *,
+                                       valid_heads=None, allowed_base_refs=None, allow_base_retarget=False):
                   candidates = {}
                   permissions = {}
                   allowed_heads = set(valid_heads) if valid_heads else {head}
@@ -771,7 +809,8 @@ jobs:
                           base_ref_ok = True
                           if "Base" in value:
                               declared_ref = value["Base"].strip().split("@", 1)[0]
-                              base_ref_ok = declared_ref == base["ref"] or allow_base_retarget
+                              permitted_refs = {base["ref"]} | (set(allowed_base_refs) if allowed_base_refs else set())
+                              base_ref_ok = declared_ref in permitted_refs or allow_base_retarget
                           decision["head_match"] = value["Head"] in allowed_heads and base_ref_ok
                           decision["finding_match"] = ("Finding" not in value if "root" in item else value.get("Finding") == key)
                           decision["after_findings"] = decision["created"] > max(changed)
@@ -865,11 +904,20 @@ jobs:
                       and not structured["failed"] and not structured["unknown_findings"]
                       and all(review["commit_sha"] == carried["source_head"] for review in structured["reviews"].values())
                   )
-                  valid_heads = {head} | ({carried["source_head"]} if carried else set())
+                  valid_heads = {head}
+                  if carried:
+                      valid_heads.add(carried["source_head"])
+                      carried_proof = carried.get("proof")
+                      if isinstance(carried_proof, dict):
+                          for key in ("origin_head", "carried_from"):
+                              val = carried_proof.get(key)
+                              if isinstance(val, str) and re.fullmatch(r"[0-9a-f]{40}", val):
+                                  valid_heads.add(val)
+                  same_head_refs = self.same_head_equivalent_base_refs(number, head, patch_id)
                   dispositions = self.finding_dispositions(
                       comments, inline, head, base_identity(pr), inventory,
                       completed or carried_completed, summary.get("updated_at"), reviews,
-                      valid_heads=valid_heads, allow_base_retarget=bool(carried),
+                      valid_heads=valid_heads, allowed_base_refs=same_head_refs, allow_base_retarget=bool(carried),
                   )
                   if carried and isinstance(carried.get("proof"), dict) and carried["proof"].get("kind") == "verified_dispositions":
                       expected_replies = {row["finding"]: row for row in carried["proof"].get("replies", [])
