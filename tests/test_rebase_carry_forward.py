@@ -39,13 +39,17 @@ index 9999999..bbbbbbb 100644
 
 
 class PatchIdTests(unittest.TestCase):
-    def test_compute_patch_id_matches_across_rebased_offsets_and_rejects_edits(self):
+    def test_compute_patch_id_matches_across_rebased_offsets_and_rejects_edits_and_whitespace(self):
         first = gate.compute_patch_id(DIFF_BASE)
         rebased = gate.compute_patch_id(DIFF_REBASED)
         modified = gate.compute_patch_id(DIFF_MODIFIED)
+        ws_changed = gate.compute_patch_id(DIFF_REBASED.replace('return "hello"', 'return "h ello"'))
+        indent_changed = gate.compute_patch_id(DIFF_REBASED.replace('+    # added greeting', '+        # added greeting'))
         self.assertIsNotNone(first)
         self.assertEqual(first, rebased)
         self.assertNotEqual(first, modified)
+        self.assertNotEqual(first, ws_changed)
+        self.assertNotEqual(first, indent_changed)
         self.assertIsNone(gate.compute_patch_id(""))
         self.assertIsNone(gate.compute_patch_id("   \n"))
 
@@ -252,3 +256,112 @@ class RebaseCarryForwardTests(unittest.TestCase):
         self.assertEqual(second_h2[0], "success")
         self.assertEqual(state_h2["proof"]["kind"], "verified_dispositions")
         self.assertEqual(state_h2["proof"]["carried_from"], h1)
+
+    def test_carried_verified_dispositions_respects_higher_disposition_floor(self):
+        h1, h2 = "a" * 40, "b" * 40
+        pid = "v1:" + "4" * 40
+        fixture = DispositionTests()
+        fixture.setUp()
+        fixture.decisions()
+        fixture.api.pr_patch_id = mock.Mock(return_value=pid)
+        fixture.api.force_push_ancestors = mock.Mock(return_value=[])
+        snap_h1 = fixture.api.snapshot(1)
+        state_h1, _, second_h1 = fixture.verdict(snap_h1)
+        self.assertEqual(second_h1[0], "success")
+        h1_evidence = {
+            "id": 502,
+            "name": gate.EVIDENCE_CHECK,
+            "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID},
+            "conclusion": "success",
+            "external_id": f"codex-gate-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps(state_h1)},
+        }
+        fixture.pr["head"]["sha"] = h2
+        fixture.pr["base"] = {"ref": "main", "sha": "e" * 40}
+        fixture.metadata["code_review"] = {
+            "commit_sha": h2, "status": "running",
+            "has_any_findings": None, "has_unresolved_findings": None,
+        }
+        fixture.refresh_summary(status="Running", completion=120)
+        fixture.comments[0]["updated_at"] = iso(125)
+        fixture.api.force_push_ancestors = mock.Mock(return_value=[h1])
+        orig_pages = fixture.api.pages
+        fixture.api.pages = lambda path, key=None: (
+            [h1_evidence] if path == f"commits/{h1}/check-runs?filter=all" else orig_pages(path)
+        )
+        snap_h2 = fixture.api.snapshot(1)
+        state = gate.initialize(snap_h2, 130)
+        state["disposition_floors"] = {"inline:11": 999}
+        self.assertEqual(gate.observe(state, snap_h2, 130)[0], "pending")
+        self.assertEqual(gate.observe(state, snap_h2, 160)[0], "pending")
+
+    def test_mixed_head_structured_failure_blocks_carried_acceptance(self):
+        h1, h2 = "a" * 40, "b" * 40
+        pid = "v1:" + "3" * 40
+        mixed_failed = {
+            "comment_id": 1,
+            "reviews": {
+                "code_review": {"commit_sha": h2, "status": "failed",
+                                "has_any_findings": None, "has_unresolved_findings": None},
+                "security_review": {"commit_sha": h1, "status": "completed",
+                                    "has_any_findings": False, "has_unresolved_findings": False},
+            },
+            "digest": "mixed-failed",
+            "current_head": False,
+            "completed": False,
+            "failed": True,
+            "unresolved": False,
+            "unknown_findings": True,
+            "has_findings": False,
+            "clean": False,
+        }
+        carried = {
+            "source_head": h1,
+            "patch_id": pid,
+            "conclusion": "success",
+            "proof": {"kind": "clean_codex", "digest": "clean-h1"},
+            "inventory_digest": "empty-inv",
+        }
+        snap = sample(head=h2, completed=False, structured=mixed_failed) | {
+            "patch_id": pid,
+            "inventory_digest": "empty-inv",
+            "carried": carried,
+        }
+        state = gate.initialize(snap, 0)
+        self.assertEqual(gate.observe(state, snap, 0)[0], "failure")
+
+    def test_prior_target_feedback_marker_accepted_on_patch_equivalent_retarget(self):
+        import contextlib, io
+        h1 = "a" * 40
+        pid = "v1:" + "2" * 40
+        prior_base = {"ref": "feat-1", "sha": "1" * 40}
+        new_base = {"ref": "main", "sha": "2" * 40}
+        clean = sample(head=h1, base=new_base, completed=True) | {"patch_id": pid}
+        feedback_marker = {
+            "id": 90,
+            "name": gate.FEEDBACK_CHECK,
+            "head_sha": h1,
+            "app": {"id": gate.ACTIONS_APP_ID},
+            "status": "completed",
+            "conclusion": "neutral",
+            "external_id": f"codex-feedback-v1:owner/repo:1:{h1}",
+            "output": {"text": json.dumps({
+                "version": 1, "head": h1, "base": prior_base,
+                "patch_id": pid, "disposition_floors": {"inline:11": 202},
+            })},
+        }
+        api = FakeGitHub([clean, clean])
+        api.pr_patch_id = mock.Mock(return_value=pid)
+        orig_pages = api.pages
+        api.pages = lambda path, key=None: [feedback_marker] + orig_pages(path, key)
+        orig_call = api.repo_call
+        api.repo_call = lambda path, data=None, method=None: (
+            orig_call(path, data, method) | {"base": new_base}
+            if path == "pulls/1" else orig_call(path, data, method)
+        )
+        now = [0]
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = gate.run(api, 1, lambda: now[0], lambda s: now.__setitem__(0, now[0] + s), expected_head=h1)
+        self.assertTrue(ok)
+        self.assertEqual(json.loads(api.check["output"]["text"])["disposition_floors"]["inline:11"], 202)

@@ -55,7 +55,7 @@ def compute_patch_id(diff_text):
     if not isinstance(diff_text, str) or not diff_text.strip():
         return None
     proc = subprocess.run(
-        ["git", "patch-id", "--stable"],
+        ["git", "patch-id", "--verbatim"],
         input=diff_text.encode("utf-8"),
         capture_output=True,
         timeout=20,
@@ -264,10 +264,23 @@ def observe(state, snapshot, now):
     if "manual_since" in state:
         state["review_since"] = max(state.get("review_since", float("-inf")), state.pop("manual_since"))
     carried = snapshot.get("carried")
+    reviews_map = (structured or {}).get("reviews") or {}
+    any_current_head_failed = any(
+        isinstance(r, dict) and r.get("commit_sha") == state["head"] and r.get("status") == "failed"
+        for r in reviews_map.values()
+    )
+    any_current_head_findings = any(
+        isinstance(r, dict) and r.get("commit_sha") == state["head"] and r.get("status") == "completed"
+        and (r.get("has_any_findings") is True or r.get("has_any_findings") is None
+             or r.get("has_unresolved_findings") is None)
+        for r in reviews_map.values()
+    )
     carried_usable = bool(
         carried and carried.get("patch_id") and carried["patch_id"] == snapshot.get("patch_id")
         and not snapshot.get("unresolved_threads", False)
         and not snapshot["failed"]
+        and not any_current_head_failed
+        and not any_current_head_findings
         and not (structured and structured["current_head"] and structured["failed"])
         and not (structured and structured["current_head"] and structured["completed"]
                  and (structured["has_findings"] or structured["unknown_findings"]))
@@ -321,7 +334,10 @@ def observe(state, snapshot, now):
         if prior_proof.get("kind") == "clean_codex" and not findings:
             proof = prior_proof | {"carried_from": carried["source_head"], "patch_id": carried["patch_id"]}
         elif (prior_proof.get("kind") == "verified_dispositions"
-              and bool(keys) and carried.get("dispositions_preserved") is True):
+              and bool(keys) and carried.get("dispositions_preserved") is True
+              and all(key in dispositions
+                      and dispositions[key]["id"] == state["disposition_floors"].get(key)
+                      for key in keys)):
             proof = prior_proof | {"carried_from": carried["source_head"], "patch_id": carried["patch_id"]}
     if proof is None:
         state["candidate"] = state["candidate_at"] = None
@@ -336,7 +352,7 @@ def observe(state, snapshot, now):
             reason = "Codex findings remain; waiting for verified feedback handling"
         if dispositions and not verified and review_finished:
             reason = "Every finding needs a valid current fixed or won’t-fix decision"
-        if (structured and structured["current_head"] and structured["failed"]) or snapshot["failed"]:
+        if any_current_head_failed or (structured and structured["current_head"] and structured["failed"]) or snapshot["failed"]:
             return "failure", "Codex review failed; no automatic retry is requested"
         return "pending", reason
     evidence = [snapshot["head"], proof,
@@ -842,10 +858,16 @@ class GitHub:
                 or not base_compatible(base_identity(pr), base_identity(after), patch_id, after_patch_id)
                 or after["state"] != "open" or after["draft"]):
             raise ValueError("PR changed during evidence collection")
+        current_head_failed = bool(
+            structured and any(
+                r.get("commit_sha") == head and r.get("status") == "failed"
+                for r in (structured.get("reviews") or {}).values()
+            )
+        )
         result = {"head": head, "base": base_identity(pr),
                   "summary": digest([summary.get("id"), body, summary.get("updated_at")]),
                   "completed": completed, "review_completed": completed,
-                  "failed": bool(structured and structured["current_head"] and structured["failed"]),
+                  "failed": current_head_failed,
                   "structured": structured,
                   "findings": findings, "review_findings": review_findings,
                   "inventory": inventory, "inventory_digest": inventory_digest, "review_digest": review_digest,
@@ -885,6 +907,7 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
     base = base_identity(pr)
     external = f"codex-gate-v1:{api.repo}:{number}:{head}"
     checks = api.pages(f"commits/{head}/check-runs?filter=all", "check_runs")
+    current_patch_id = api.pr_patch_id(base["sha"], head) if hasattr(api, "pr_patch_id") else None
     event_floors = {"disposition_floors": dict(getattr(api, "disposition_floors", {}))}
     feedback_external = f"codex-feedback-v1:{api.repo}:{number}:{head}"
     legacy_feedback_prefix = f"codex-feedback-v1:{api.repo}:{number}:{head}:"
@@ -895,9 +918,14 @@ def run(api, number, clock=time.time, sleep=time.sleep, *, expected_head):
                 or (ext_id != feedback_external and not ext_id.startswith(legacy_feedback_prefix))):
             continue
         saved = json.loads(check["output"]["text"])
+        saved_base = saved.get("base") if isinstance(saved, dict) else None
         if (not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1
                 or saved.get("head") != head
-                or (isinstance(saved.get("base"), dict) and saved["base"].get("ref") != base["ref"])
+                or not isinstance(saved_base, dict)
+                or not isinstance(saved_base.get("ref"), str) or not saved_base["ref"]
+                or not isinstance(saved_base.get("sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", saved_base["sha"])
+                or not base_compatible(saved_base, base, saved.get("patch_id"), current_patch_id)
                 or check.get("status") != "completed" or check.get("conclusion") != "neutral"
                 or not isinstance(saved.get("disposition_floors"), dict)
                 or any(not isinstance(key, str) or not re.fullmatch(r"(?:inline|issue|review):[1-9][0-9]*", key)
@@ -1035,6 +1063,9 @@ def persist_disposition_floors(api, number, head, base):
     if not floors:
         return
     state = {"version": 1, "head": head, "base": base, "disposition_floors": floors}
+    patch_id = api.pr_patch_id(base["sha"], head) if hasattr(api, "pr_patch_id") else None
+    if patch_id:
+        state["patch_id"] = patch_id
     marker = api.repo_call("check-runs", {"name": FEEDBACK_CHECK, "head_sha": head,
                   "external_id": f"codex-feedback-v1:{api.repo}:{number}:{head}",
                   "status": "completed", "conclusion": "neutral",

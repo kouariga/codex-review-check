@@ -63,16 +63,16 @@ required. Acceptance binds to the reviewed PR head and target branch name
 (`base.ref`), not to a moving `base.sha`, so routine commits landing on `main`
 do not invalidate an already-reviewed PR or its maintainer dispositions.
 Retargeting a PR to a different base branch (`base.ref` change) fails closed
-unless the PR diff's canonical `git patch-id --stable` (plus binary blob SHAs)
+unless the PR diff's canonical `git patch-id --verbatim` (plus binary blob SHAs)
 matches the previously observed diff.
 
 Across pure stack rebases or retargets (`H1 -> H2` with an identical canonical
-`git patch-id --stable` and binary blob set, no new Codex findings or failures,
+`git patch-id --verbatim` and binary blob set, no new Codex findings or failures,
 and all threads still resolved), verified acceptance (`clean_codex` or
 `verified_dispositions`) and prior disposition floors carry forward from the
-same PR's trusted `codex-review-evidence` check run. Any code edit, conflict
-resolution, or truncated (>299 file) compare diff fails closed and requires a
-fresh Codex review of the new head.
+same PR's trusted `codex-review-evidence` check run. Any code edit, whitespace
+change, conflict resolution, or truncated (>299 file) compare diff fails closed
+and requires a fresh Codex review of the new head.
 
 Merge queues are unsupported. Do not configure this gate as a required merge-queue
 check. Reviews bind to a PR head and base, and do not attest the synthetic
