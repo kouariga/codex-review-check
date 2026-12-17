@@ -170,8 +170,8 @@ class StructuredVerdictTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             api.snapshot(1)
 
-    def test_head_or_base_change_during_collection_is_unavailable(self):
-        for change in ({'head': {'sha': 'b' * 40}}, {'base': {'ref': 'main', 'sha': 'e' * 40}}):
+    def test_head_or_base_ref_change_during_collection_is_unavailable(self):
+        for change in ({'head': {'sha': 'b' * 40}}, {'base': {'ref': 'release', 'sha': 'e' * 40}}):
             api = self.api()
             original, count = api.repo_call, [0]
             def call(path):
@@ -181,9 +181,9 @@ class StructuredVerdictTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 api.snapshot(1)
 
-    def test_head_or_base_change_before_publication_cannot_pass(self):
+    def test_head_or_base_ref_change_before_publication_cannot_pass(self):
         complete = self.api().snapshot(1)
-        for change in ({'head': {'sha': 'b' * 40}}, {'base': {'ref': 'main', 'sha': 'e' * 40}},
+        for change in ({'head': {'sha': 'b' * 40}}, {'base': {'ref': 'release', 'sha': 'e' * 40}},
                        {'draft': True}, {'state': 'closed'}):
             api = FakeGitHub([complete])
             original, reads = api.repo_call, [0]

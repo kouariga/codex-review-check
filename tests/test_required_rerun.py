@@ -259,16 +259,19 @@ class NativeRerunTests(unittest.TestCase):
                 self.assertIs(self.rerun(api), False)
                 self.assertEqual(api.writes, [])
         for changeset in ({'number': 2}, {'head': {'sha': 'c' * 40}},
-                          {'base': {'sha': 'c' * 40, 'ref': 'main'}},
                           {'base': {'sha': BASE, 'ref': 'other'}}):
             with self.subTest(pr=changeset):
                 api = NativeGitHub()
                 api.workflow['pull_requests'][0].update(changeset)
                 self.assertIs(self.rerun(api), False)
                 self.assertEqual(api.writes, [])
+        # Advancing base SHA on the same target branch still allows native rerun.
+        api = NativeGitHub()
+        api.workflow['pull_requests'][0]['base'] = {'sha': 'c' * 40, 'ref': 'main'}
+        self.assertIs(self.rerun(api), True)
 
     def test_identity_is_rechecked_immediately_before_rerun(self):
-        for change in ({'head': {'sha': 'c' * 40}}, {'base': {'sha': 'c' * 40, 'ref': 'main'}},
+        for change in ({'head': {'sha': 'c' * 40}}, {'base': {'sha': BASE, 'ref': 'other'}},
                        {'draft': True}, {'state': 'closed'}):
             api = NativeGitHub()
             api.change_pr = change
@@ -485,10 +488,10 @@ class NativeRerunTests(unittest.TestCase):
         api.disposition_floors = {'inline:11': 202}
         gate.persist_disposition_floors(api, 1, HEAD, snapshot['base'])
         marker = api.feedback[0]
-        other_base = {'ref': 'main', 'sha': 'c' * 40}
+        other_base_ref = {'ref': 'release', 'sha': 'c' * 40}
         for change in ({'head_sha': 'c' * 40}, {'app': {'id': 1}},
                        {'external_id': 'codex-feedback-v1:owner/other:1:' + HEAD},
-                       {'external_id': f'codex-feedback-v1:owner/repo:1:{HEAD}:{gate.digest(other_base)}'}):
+                       {'external_id': 'codex-feedback-v1:owner/repo:2:' + HEAD}):
             native = FakeGitHub([snapshot], copy.deepcopy(evidence))
             native.pages = lambda *args: [evidence, marker | change]
             native.repo_call = self.native_calls(native, fixture.pr)
@@ -507,7 +510,7 @@ class NativeRerunTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertIs(gate.run(native, 1, lambda: now[0], sleep, expected_head=HEAD), False)
         self.assertEqual(json.loads(native.check['output']['text'])['disposition_floors']['inline:11'], 202)
-        for invalid in ({'version': 2}, {'head': 'c' * 40}, {'base': other_base},
+        for invalid in ({'version': 2}, {'head': 'c' * 40}, {'base': other_base_ref},
                         {'disposition_floors': {'inline:11': -1}},
                         {'disposition_floors': {'inline:11': True}}):
             damaged = copy.deepcopy(marker)

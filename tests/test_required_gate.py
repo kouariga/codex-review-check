@@ -65,28 +65,33 @@ class RequiredGateTests(unittest.TestCase):
             self.assertIs(self.run_gate(api), False)
             self.assertEqual(api.writes, [])
 
-    def test_head_and_base_changes_stop_observation(self):
-        for snapshot in (sample(head='b' * 40), sample(base={'ref': 'main', 'sha': 'e' * 40})):
+    def test_head_and_base_ref_changes_stop_observation(self):
+        for snapshot in (sample(head='b' * 40), sample(base={'ref': 'release', 'sha': 'e' * 40})):
             api = FakeGitHub([sample(), snapshot])
             self.assertIs(self.run_gate(api), False)
             self.assertEqual(api.check['conclusion'], 'failure')
 
-    def test_base_change_remains_blocked_across_retries_and_same_head_rereviews(self):
+    def test_base_ref_change_remains_blocked_while_same_branch_sha_advance_passes(self):
         clean = sample(completed=True)
-        for prior_base in ({'ref': 'release', 'sha': 'd' * 40},
-                           {'ref': 'main', 'sha': 'e' * 40}):
-            for conclusion in (None, 'failure', 'success'):
-                with self.subTest(base=prior_base, conclusion=conclusion):
-                    state = gate.initialize(clean | {'base': prior_base}, 0)
-                    saved = saved_check(conclusion=conclusion, state=state)
-                    for _ in range(2):
-                        api = FakeGitHub([sample(eyes=True), clean], saved)
-                        self.assertIs(self.run_gate(api), False)
-                        self.assertEqual(api.check['conclusion'], 'failure')
-                        self.assertEqual(json.loads(api.check['output']['text'])['base'], prior_base)
-                        self.assertIn('base changed', api.check['output']['title'])
-                        self.assertNotIn('success', [row.get('conclusion') for row in api.writes])
-                        saved = api.check
+        prior_base = {'ref': 'release', 'sha': 'd' * 40}
+        for conclusion in (None, 'failure', 'success'):
+            with self.subTest(base=prior_base, conclusion=conclusion):
+                state = gate.initialize(clean | {'base': prior_base}, 0)
+                saved = saved_check(conclusion=conclusion, state=state)
+                for _ in range(2):
+                    api = FakeGitHub([sample(eyes=True), clean], saved)
+                    self.assertIs(self.run_gate(api), False)
+                    self.assertEqual(api.check['conclusion'], 'failure')
+                    self.assertEqual(json.loads(api.check['output']['text'])['base'], prior_base)
+                    self.assertIn('base changed', api.check['output']['title'])
+                    self.assertNotIn('success', [row.get('conclusion') for row in api.writes])
+                    saved = api.check
+        moved_main = {'ref': 'main', 'sha': 'e' * 40}
+        state = gate.initialize(clean | {'base': moved_main}, 0)
+        gate.observe(state, clean | {'base': moved_main}, 0)
+        gate.observe(state, clean | {'base': moved_main}, 30)
+        api = FakeGitHub([clean], saved_check(conclusion='success', state=state))
+        self.assertIs(self.run_gate(api), True)
 
     def test_new_head_after_base_change_can_accept_its_own_structured_review(self):
         old = gate.initialize(sample(base={'ref': 'release', 'sha': 'e' * 40}), 0)
