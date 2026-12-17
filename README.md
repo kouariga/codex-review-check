@@ -74,6 +74,23 @@ same PR's trusted `codex-review-evidence` check run. Any code edit, whitespace
 change, conflict resolution, or truncated (>299 file) compare diff fails closed
 and requires a fresh Codex review of the new head.
 
+GitHub can retarget a child PR to the main branch before the author
+replays the child patch. The required job fails on the intermediate diff.
+When the diff changes, that job leaves the original accepted evidence
+intact. A delayed event for the old head cannot approve the new head.
+The replay must match the accepted patch and pass two live observations.
+The checker never reconstructs missing patch, inventory, or approval digests.
+A newer failed check or restarted source review blocks reuse. Saved feedback
+thresholds still apply, including decisions edited or deleted during retargeting.
+
+GitHub can also move an inline thread to the new commit. For a resolved
+line thread, the checker substitutes the source SHA for the current
+`commit_id` on the root and all replies in a temporary copy. The original
+anchor, file, hunk, line and side must agree across the thread. Both the
+full inventory and the decision records must then match the accepted
+digests. A partial move or any other field change blocks reuse. The next
+observation records the live hashes so a later replay can repeat this check.
+
 Merge queues are unsupported. Do not configure this gate as a required merge-queue
 check. Reviews bind to a PR head and base, and do not attest the synthetic
 `merge_group` commit. Queue support needs a separate review contract.
