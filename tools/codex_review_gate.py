@@ -155,6 +155,7 @@ Codex can also answer questions or update the PR. Try commenting "@codex address
 
 def is_finding_review_wrapper(body):
     normalized = re.sub(r"(\*\*Reviewed commit:\*\* `)[0-9a-f]{7,40}(`)", r"\1{commit}\2", body)
+    normalized = re.sub(r"\s*<!-- codex-review-turn:[0-9a-f]{16,128}:findings -->\s*\Z", "", normalized)
     return normalized.split() == FINDING_REVIEW_WRAPPER.split()
 
 
