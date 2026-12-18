@@ -685,3 +685,17 @@ class DispositionTests(unittest.TestCase):
         self.assertTrue(self.event('issue_comment', malformed, previous, 'edited'))
         self.assertEqual(self.api.disposition_floors, {'issue:21': 205, 'review:33': 205})
         self.assertEqual(self.verdict()[2][0], 'pending')
+
+    def test_finding_review_wrapper_allows_trailing_codex_review_turn_marker(self):
+        turn = '<!-- codex-review-turn:' + '82ce' * 16 + ':findings -->'
+        base = gate.FINDING_REVIEW_WRAPPER.replace('{commit}', 'a' * 10)
+        self.assertTrue(gate.is_finding_review_wrapper(base))
+        self.assertTrue(gate.is_finding_review_wrapper(base + '\n\n' + turn + '\n'))
+        self.assertFalse(gate.is_finding_review_wrapper(base + '\nExtra substantive note\n' + turn))
+        self.assertFalse(gate.is_finding_review_wrapper(base + '\n\n<!-- codex-review-turn:nothex:findings -->'))
+        self.assertFalse(gate.is_finding_review_wrapper(base + '\n\n<!-- codex-review-turn:' + '82ce' * 16 + ':other -->'))
+        self.reviews[1]['body'] = base + '\n\n' + turn
+        self.decisions()
+        snapshot = self.api.snapshot(1)
+        self.assertNotIn('review:32', {item['key'] for item in snapshot['inventory']})
+        self.assertEqual(self.verdict()[2][0], 'success')
