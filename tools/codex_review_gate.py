@@ -12,6 +12,7 @@ import urllib.request
 import urllib.error
 
 BOT_ID = 199175422
+DEVIN_BOT_ID = 158243242
 CODEX_APP_ID = 1144995
 ACTIONS_APP_ID = 15368
 LEGACY_CHECK = "codex-cloud-review"
@@ -31,6 +32,10 @@ def bot(value):
 
 def trusted(value):
     return bot(value) and (value.get("performed_via_github_app") or {}).get("id") == CODEX_APP_ID
+
+
+def has_devin_disposition(proof):
+    return any(reply["author"] == DEVIN_BOT_ID for reply in proof.get("replies", []))
 
 
 def digest(value):
@@ -446,6 +451,8 @@ def observe(state, snapshot, now):
         return "success", ("Clean Codex approval carried forward across patch-equivalent rebase"
                            if proof["kind"] == "clean_codex"
                            else "Verified feedback handling carried forward across patch-equivalent rebase")
+    if has_devin_disposition(proof):
+        return "success", "Verified feedback handling includes Devin dispositions"
     return "success", ("Clean Codex approval confirmed on current head" if proof["kind"] == "clean_codex"
                        else "Feedback handling verified by maintainer attestation")
 
@@ -776,7 +783,16 @@ class GitHub:
             cursors.add(cursor)
         raise ValueError("Review chronology pagination limit reached")
 
+    @staticmethod
+    def authorized_devin(user):
+        return (os.environ.get("CODEX_ALLOW_DEVIN_DISPOSITIONS") == "true"
+                and isinstance(user, dict)
+                and user.get("type") == "Bot" and type(user.get("id")) is int
+                and user["id"] == DEVIN_BOT_ID and user.get("login") == "devin-ai-integration[bot]")
+
     def privileged(self, user):
+        if self.authorized_devin(user):
+            return True
         if (not isinstance(user, dict) or user.get("type") != "User"
                 or type(user.get("id")) is not int or not isinstance(user.get("login"), str)
                 or not re.fullmatch(r"[A-Za-z0-9-]+", user["login"])):
@@ -861,7 +877,7 @@ class GitHub:
             if not targets:
                 continue
             user = comment.get("user") or {}
-            identity = (user.get("id"), user.get("login"), user.get("type"))
+            identity = (type(user.get("id")), user.get("id"), user.get("login"), user.get("type"))
             if identity not in permissions:
                 permissions[identity] = self.privileged(user)
             if permissions[identity]:
@@ -1057,8 +1073,11 @@ def publish(api, check_id, state, status, reason):
     payload = {"status": "completed" if status in ("success", "failure", "stale") else "in_progress",
                "output": {"title": reason, "summary": "Persisted Codex review observation.",
                           "text": json.dumps(state, sort_keys=True)}}
-    if (state.get("proof") or {}).get("kind") == "verified_dispositions":
-        payload["output"]["summary"] += " Feedback handling is maintainer-attested. This is not clean Codex approval."
+    proof = state.get("proof") or {}
+    if proof.get("kind") == "verified_dispositions":
+        attribution = ("Feedback handling includes Devin dispositions." if has_devin_disposition(proof)
+                       else "Feedback handling is maintainer-attested.")
+        payload["output"]["summary"] += f" {attribution} This is not clean Codex approval."
     if payload["status"] == "completed":
         payload["conclusion"] = "success" if status == "success" else "failure"
     previous = getattr(api, "last_publish", {})
@@ -1320,6 +1339,15 @@ def rerun_required_job(api, number, job_name, workflow_path, clock=time.time, sl
         pr = api.repo_call(f"pulls/{number}")
 
 
+def privileged_disposition_event(api, event):
+    sender, author = event.get("sender"), event["comment"].get("user")
+    if not api.privileged(sender):
+        return False
+    if sender["type"] == "Bot":
+        return api.authorized_devin(author)
+    return event.get("action") in ("edited", "deleted") or api.privileged(author)
+
+
 def main():
     required = os.environ.get("CODEX_REQUIRED_REVIEW") == "true"
     if required and os.environ["GITHUB_EVENT_NAME"] != "pull_request_target":
@@ -1347,8 +1375,7 @@ def main():
             previous = event.get("changes", {}).get("body", {}).get("from", "")
             bodies = [comment.get("body", ""), previous]
             if (any(body.startswith(DECISION_PREFIX) for body in bodies)
-                    and api.privileged(event.get("sender"))
-                    and (event.get("action") in ("edited", "deleted") or api.privileged(comment.get("user")))):
+                    and privileged_disposition_event(api, event)):
                 api.disposition_floors = {key: comment["id"] for body in bodies
                                           for key in decision_targets(body, comment.get("in_reply_to_id"))}
             elif os.environ["GITHUB_EVENT_NAME"] != "pull_request_review_comment":
