@@ -61,7 +61,7 @@ build, publish, or deployment jobs must stay in separate workflows.
 Strict up-to-date branch protection is optional when `codex-cloud-review` is
 required. Acceptance binds to the reviewed PR head and target branch name
 (`base.ref`), not to a moving `base.sha`, so routine commits landing on `main`
-do not invalidate an already-reviewed PR or its maintainer dispositions.
+do not invalidate an already-reviewed PR or its verified dispositions.
 Retargeting a PR to a different base branch (`base.ref` change) fails closed
 unless the PR diff's canonical `git patch-id --verbatim` (plus binary blob SHAs)
 matches the previously observed diff.
@@ -280,8 +280,8 @@ terminal result arrives, the attempt fails, and a later authorized observation c
 re-evaluate the current JSON.
 
 A separate proof kind, `verified_dispositions`, accepts accountable handling of
-feedback. It does not mean Codex gave a clean review. A repository writer,
-maintainer, or administrator replies directly to each inline finding and resolves
+feedback. It does not mean Codex gave a clean review. An authorized decision
+author replies directly to each inline finding and resolves
 its thread. Use this exact first line and these fields, replacing the example
 revisions with the current full 40-character SHAs.
 
@@ -341,8 +341,8 @@ Once an authorized edit or deletion event is saved, it preserves the previous
 target as well as the new target, so that event cannot restore an older reply.
 A current maintainer can invalidate an edited or deleted decision even if its
 author no longer has write access. Creation still requires a privileged author;
-acceptance always rechecks the decision author's current permission.
-A newer valid reply recovers it. Events initiated by users without write access cannot advance these boundaries.
+acceptance always rechecks the decision author's authority.
+A newer valid reply recovers it. Unauthorized senders cannot advance these boundaries.
 
 If an observer fails before saving a deletion, a manual dispatch cannot rebuild
 the missing payload. Rerun the original failed event with its retained payload,
@@ -353,7 +353,7 @@ they cannot persist these records or rerun the native job. Their inline event
 handling is unsupported without a trusted writable route. See [GitHub event
 permissions](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_review_comment).
 
-Decision authors must have account type `User`. The collaborator permission
+For accounts of type `User`, the checker verifies repository permissions. The collaborator permission
 endpoint must currently grant write, maintain, or admin and return the same
 immutable user ID. Author associations cannot authorize a decision. Permission
 lookups are shared across the same author's comments within one snapshot and
@@ -361,6 +361,22 @@ rechecked in each new snapshot. A noncollaborator's 404 is ignored; other errors
 cannot authorize. This checks authority and evidence bindings, not whether the
 semantic judgment is correct or a human personally inspected the code. An agent
 can publish a delegated audit under an authorized account.
+
+### Optional Devin decisions
+
+By default only authorized users can record decisions. To delegate this
+authority to Devin, set `allow-devin-dispositions: true` under `with` on
+both the reusable observer workflow call and the required action step.
+Keep both settings in sync so the observer and required check agree.
+Enable this only if you trust the integration to assess and document
+feedback on behalf of your maintainers.
+
+With this option enabled, the checker also accepts decisions from GitHub
+account `devin-ai-integration[bot]` with type `Bot` and numeric ID `158243242`.
+Devin can invalidate only its own decisions. It must supply the same evidence
+as a human author. It cannot provide the Codex review or clean approval.
+
+### Proof and confirmation
 
 Canonical fingerprints include substantive comment and review fields, immutable
 user and app IDs, and thread resolution. Viewer-dependent author associations,
@@ -370,8 +386,9 @@ observations at least 30 seconds apart are required. Changes to review evidence
 reset confirmation; an observed new review cycle requires newer decisions.
 
 Successful titles distinguish `Clean Codex approval confirmed on current head`
-from `Feedback handling verified by maintainer attestation`. The latter explicitly
-denies clean Codex approval. Check output records the proof kind, each finding's
+from `Feedback handling verified by maintainer attestation` and
+`Verified feedback handling includes Devin dispositions`. Both feedback
+summaries explicitly distinguish handling from clean approval. Check output records the proof kind, each finding's
 reply ID, author ID and digest, plus a combined proof digest. Switching proof
 kinds restarts confirmation. Clean Codex approval takes precedence when both
 paths qualify. The workflow is event-driven, not a continuous monitor; changes
@@ -388,8 +405,8 @@ disposition floors, but old receipt proofs cannot establish acceptance.
 Security Review alone cannot approve the check. Ordinary issue comments do not
 start the observer. All inline comment events trigger
 revalidation because a new reply can invalidate a prior decision. Receipt creation, edits,
-and deletions qualify only when the event sender currently has repository write
-authority, checked before any check write. Marker removal uses the previous
+and deletions require an authorized sender as described above. The checker
+verifies the sender before any check write. Marker removal uses the previous
 comment body supplied with an edit event. A restart resumes an incomplete run. A new authorized invocation creates a new
 run when renewing a completed lifecycle, retaining head/base and disposition
 floors while clearing candidate confirmation. Completed runs remain history; only

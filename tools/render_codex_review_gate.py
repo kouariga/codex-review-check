@@ -9,6 +9,10 @@ name: Codex Review Check
 on:
   workflow_call:
     inputs:
+      allow-devin-dispositions:
+        description: Accept verified decisions from the Devin GitHub integration
+        type: boolean
+        default: false
       required-job:
         description: Native required job to rerun after Codex review and disposition events
         type: string
@@ -33,6 +37,7 @@ jobs:
       - name: Observe metadata without executing PR code
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          CODEX_ALLOW_DEVIN_DISPOSITIONS: ${{ inputs.allow-devin-dispositions }}
           CODEX_REQUIRED_JOB: ${{ inputs.required-job }}
         shell: bash
         run: |

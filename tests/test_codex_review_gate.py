@@ -697,6 +697,14 @@ class RunnerTests(unittest.TestCase):
             self.run_gate(api)
         self.assertEqual(api.writes, [])
 
+    def test_devin_opt_in_defaults_off_on_both_entry_points(self):
+        for file, default in [('action.yml', "'false'"), ('.github/workflows/review.yml', 'false')]:
+            with self.subTest(file=file):
+                entry = (ROOT / file).read_text()
+                declaration = entry.split('allow-devin-dispositions:', 1)[1].split('default:', 1)[1]
+                self.assertEqual(declaration.splitlines()[0].strip(), default)
+                self.assertIn('CODEX_ALLOW_DEVIN_DISPOSITIONS: ${{ inputs.allow-devin-dispositions }}', entry)
+
     def test_generated_workflow_matches_single_source_and_compiles(self):
         spec = importlib.util.spec_from_file_location("render", ROOT / "tools/render_codex_review_gate.py")
         module = importlib.util.module_from_spec(spec)

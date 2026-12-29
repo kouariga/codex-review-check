@@ -16,6 +16,7 @@ def iso(seconds):
 class DispositionTests(unittest.TestCase):
     def setUp(self):
         self.api = gate.GitHub('unused', 'owner/repo')
+        self.devin = dict(id=158243242, login='devin-ai-integration[bot]', type='Bot')
         self.user = {'id': 42, 'login': 'maintainer', 'type': 'User'}
         self.pr = {'state': 'open', 'draft': False, 'head': {'sha': 'a' * 40},
                    'base': {'ref': 'main', 'sha': 'd' * 40}}
@@ -116,6 +117,52 @@ class DispositionTests(unittest.TestCase):
         first = gate.observe(state, snapshot, 120)
         second = gate.observe(state, snapshot, 150)
         return state, first, second
+
+    def allow_devin(self):
+        patch = mock.patch.dict(gate.os.environ, CODEX_ALLOW_DEVIN_DISPOSITIONS='true')
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_devin_is_disabled_by_default(self):
+        with mock.patch.dict(gate.os.environ):
+            gate.os.environ.pop('CODEX_ALLOW_DEVIN_DISPOSITIONS', None)
+            for decision in self.decisions():
+                decision['user'] = self.devin
+            self.assertEqual(self.verdict()[2][0], 'pending')
+            gate.os.environ['CODEX_ALLOW_DEVIN_DISPOSITIONS'] = 'yes'
+            self.assertEqual(self.verdict()[2][0], 'pending')
+
+    def test_opted_in_devin_can_dispose_inline_and_top_level_findings(self):
+        self.allow_devin()
+        decisions = self.decisions()
+        for decision in decisions:
+            decision['user'] = self.devin
+        state, _, second = self.verdict()
+        self.assertEqual(second[0], 'success')
+        self.assertEqual(state['proof']['kind'], 'verified_dispositions')
+        self.assertIn('Devin', second[1])
+        decisions[0]['user'] = self.user
+        self.assertEqual(self.verdict()[2], second)
+        gate.os.environ['CODEX_ALLOW_DEVIN_DISPOSITIONS'] = 'false'
+        self.assertNotEqual(self.verdict()[2][0], 'success')
+
+    def test_opted_in_devin_requires_exact_identity_and_current_evidence(self):
+        self.allow_devin()
+        decisions = self.decisions()
+        for decision in decisions:
+            decision['user'] = self.devin
+        for patch in [dict(id=158243243), dict(id=158243242.0), dict(id='158243242'),
+                      dict(login='unrelated[bot]'), dict(type='User')]:
+            with self.subTest(patch=patch):
+                decisions[-1]['user'] = self.devin | patch
+                self.assertNotEqual(self.verdict()[2][0], 'success')
+        decisions[-1]['user'] = self.devin
+        self.assertEqual(self.verdict()[2][0], 'success')
+        self.edit_metadata[decisions[-1]['node_id']] = {'lastEditedAt': iso(111)}
+        self.assertNotEqual(self.verdict()[2][0], 'success')
+        self.edit_metadata.clear()
+        decisions[-1]['body'] = decisions[-1]['body'].replace('a' * 40, 'b' * 40)
+        self.assertNotEqual(self.verdict()[2][0], 'success')
 
     def automatic_history(self, original_head, created):
         self.comments = self.comments[:1]
@@ -513,6 +560,20 @@ class DispositionTests(unittest.TestCase):
                     mock.patch.object(gate, 'rerun_required_job', return_value=True) as rerun:
                 gate.main()
                 return rerun.called
+
+    def test_devin_events_only_invalidate_its_own_decisions(self):
+        self.allow_devin()
+        human = self.user
+        self.user = self.devin
+        for key, event in [('inline:11', 'pull_request_review_comment'), ('issue:21', 'issue_comment')]:
+            comment = self.decision(key)
+            for action in ('created', 'edited', 'deleted'):
+                with self.subTest(event=event, action=action):
+                    self.assertTrue(self.event(event, comment, action=action))
+                    self.assertEqual(self.api.disposition_floors, {key: 101})
+                    del self.api.disposition_floors
+                    self.event(event, comment | {'user': human}, action=action)
+                    self.assertFalse(hasattr(self.api, 'disposition_floors'))
 
     def test_reply_events_and_marker_removal_preserve_per_finding_floors(self):
         comment = self.decision('inline:11')
